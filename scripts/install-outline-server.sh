@@ -35,12 +35,12 @@ need_root() {
 
 public_ip() {
     # The server's own public IP, for the DNS check below.
-    curl -fsS --max-time 15 https://ifconfig.me || curl -fsS --max-time 15 https://api.ipify.org
+    curl -4 -fsS --max-time 15 https://ifconfig.me || curl -4 -fsS --max-time 15 https://api.ipify.org
 }
 
 domain_resolves_to_me() {
     # Prints the first A record for $1 (empty when the domain does not resolve).
-    getent ahosts "$1" 2>/dev/null | awk '{print $1; exit}'
+    getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}'
 }
 
 install_docker() {
