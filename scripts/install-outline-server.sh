@@ -14,6 +14,7 @@
 # Usage (on a FRESH Ubuntu 22.04/24.04 VPS, as root or with sudo):
 #   curl -sS https://raw.githubusercontent.com/ahssoe93-wq/khp-outline-manager/main/scripts/install-outline-server.sh | sudo bash
 #   — or download it first, read it, then run:  sudo bash install-outline-server.sh
+#   — or skip the prompt:  curl -sS <url> | DOMAIN=sg.example.com sudo -E bash
 #
 # The Management API URL printed at the end is a full admin credential.
 # It is printed ONCE for you to paste into the app. Do not post it anywhere.
@@ -69,7 +70,23 @@ main() {
     echo "=== KHP Outline Manager — Outline Server installer ==="
     echo
 
-    read -rp "Domain for this server (e.g. sg.example.com): " DOMAIN
+    # The domain can come from the DOMAIN env var (skip the prompt), or be
+    # typed at a prompt. When the script is piped in (curl ... | bash),
+    # stdin is the pipe (already EOF), so the prompt MUST read from the
+    # terminal (/dev/tty) — otherwise `read` gets EOF and the script dies.
+    if [ -n "${DOMAIN:-}" ]; then
+        echo "Using domain from environment: $DOMAIN"
+    elif [ -t 0 ]; then
+        read -rp "Domain for this server (e.g. sg.example.com): " DOMAIN
+    elif [ -r /dev/tty ]; then
+        read -rp "Domain for this server (e.g. sg.example.com): " DOMAIN < /dev/tty
+    else
+        echo "No terminal available to ask for the domain." >&2
+        echo "Run with DOMAIN set, e.g.:" >&2
+        echo "  curl -sS <url> | DOMAIN=sg.example.com sudo -E bash" >&2
+        echo "or download the script first and run: sudo bash install-outline-server.sh" >&2
+        exit 1
+    fi
     DOMAIN="$(echo "$DOMAIN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
     if [ -z "$DOMAIN" ]; then
         echo "No domain given. Aborting." >&2
