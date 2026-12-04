@@ -1,0 +1,48 @@
+package com.khp.outline.manager
+
+import android.app.Application
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.LocaleListCompat
+import androidx.room.Room
+import com.khp.outline.manager.api.OutlineApi
+import com.khp.outline.manager.data.AppDatabase
+import com.khp.outline.manager.data.SecureStore
+import com.khp.outline.manager.repository.OutlineRepository
+
+class App : Application() {
+
+    val api: OutlineApi by lazy { OutlineApi() }
+    val secureStore: SecureStore by lazy { SecureStore(this) }
+
+    val db: AppDatabase by lazy {
+        Room.databaseBuilder(this, AppDatabase::class.java, "khp-outline-manager.db")
+            .fallbackToDestructiveMigration()
+            .build()
+    }
+
+    val repository: OutlineRepository by lazy { OutlineRepository(api, db, secureStore) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // Apply the saved in-app language (Burmese first is the default on
+        // first run when the device locale is Burmese).
+        val prefs = getSharedPreferences("khp_prefs", MODE_PRIVATE)
+        val lang = prefs.getString("language", null)
+        if (lang.isNullOrEmpty()) {
+            val deviceLang = resources.configuration.locales.get(0)?.language
+            val tag = if (deviceLang == "my") "my" else ""
+            prefs.edit().putString("language", tag).apply()
+            if (tag.isNotEmpty()) AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
+        } else {
+            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(lang))
+        }
+    }
+
+    companion object {
+        fun setLanguage(app: Application, tag: String) {
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .edit().putString("language", tag).apply()
+            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
+        }
+    }
+}

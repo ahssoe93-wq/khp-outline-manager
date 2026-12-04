@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KHP Outline Manager</string>
+    <string name="servers_title">ဆာဗာများ</string>
+    <string name="all_keys_title">သော့များ</string>
+    <string name="add_server">ဆာဗာထည့်ရန်</string>
+    <string name="add_key">သော့အသစ်ထုတ်ရန်</string>
+    <string name="refresh">အသစ်ပြန်ယူရန်</string>
+    <string name="sort_usage">စီရန်- သုံးစွဲမှုအလိုက်</string>
+    <string name="sort_name">စီရန်- အမည်အလိုက်</string>
+    <string name="refreshing">ပြန်ယူနေသည်…</string>
+    <string name="search_hint">သော့အမည် ရှာရန် သို့မဟုတ် သော့လင့်ခ် ကပ်ရန်…</string>
+    <string name="search_label">ရှာရန်</string>
+    <string name="settings">ဆက်တင်များ</string>
+    <string name="about">အကြောင်း</string>
+    <string name="about_text">KHP Outline Manager v1.0.0 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+
+    <string name="add_server_title">ဆာဗာထည့်ရန်</string>
+    <string name="add_server_hint">Management API URL ကို ကပ်ပါ၊ ဥပမာ https://1.2.3.4:8443/SECRET — သို့မဟုတ် installer JSON {\"apiUrl\": …, \"certSha256\": …} ကို ကပ်ပါ</string>
+    <string name="api_url_label">Management API URL</string>
+    <string name="trust_self_signed">Self-signed certificate ကို ယုံကြည်ရန် (ဒီဆာဗာအတွက်)</string>
+    <string name="trust_self_signed_hint">Outline ဆာဗာများသည် self-signed certificate သုံးပါတယ်။ ချိတ်ဆက်နိုင်ဖို့ ဒါကို ဖွင့်ပါ၊ သို့မဟုတ် certificate fingerprint ပါသော installer JSON ကို ကပ်ပါ။</string>
+    <string name="add">ထည့်ရန်</string>
+    <string name="cancel">မလုပ်တော့</string>
+    <string name="save">သိမ်းရန်</string>
+    <string name="delete">ဖျက်ရန်</string>
+    <string name="remove">ဖယ်ရန်</string>
+    <string name="close">ပိတ်ရန်</string>
+    <string name="share">မျှဝေရန်</string>
+    <string name="copy">လင့်ခ်ကူးရန်</string>
+    <string name="copied">ကူးပြီးပါပြီ</string>
+    <string name="copied_link">သော့လင့်ခ် ကူးပြီးပါပြီ</string>
+    <string name="qr_code">QR ကုဒ်</string>
+    <string name="rename">အမည်ပြောင်းရန်</string>
+    <string name="rename_key">သော့အမည်ပြောင်းရန်</string>
+    <string name="rename_server">ဆာဗာအမည်ပြောင်းရန်</string>
+    <string name="key_name">သော့အမည်</string>
+    <string name="server_name">ဆာဗာအမည်</string>
+    <string name="delete_key">သော့ဖျက်ရန်</string>
+    <string name="delete_key_confirm">ဒီသော့ကို ဖျက်မှာလား။ သုံးနေတဲ့ ဝယ်သူတွေ ဆက်သုံးလို့ ရတော့မှာ မဟုတ်ပါ။ ပြန်ပြင်၍ မရပါ။</string>
+    <string name="delete_server">ဆာဗာဖျက်ရန်</string>
+    <string name="delete_server_confirm">ဒီဆာဗာကို အက်(ပ်)ထဲက ဖယ်မှာလား။ သော့တွေက ဆာဗာပေါ်မှာ ဆက်ရှိမှာပါ။</string>
+
+    <string name="set_gb_limit">GB ကန့်သတ်ချက် သတ်မှတ်ရန်</string>
+    <string name="gb_limit">GB ကန့်သတ်ချက်</string>
+    <string name="no_limit">ကန့်သတ်ချက် မရှိ</string>
+    <string name="remove_limit">ကန့်သတ်ချက် ဖယ်ရန်</string>
+    <string name="custom_gb">စိတ်ကြိုက် GB</string>
+    <string name="set_expiry">သက်တမ်းကုန်ရက် သတ်မှတ်ရန်</string>
+    <string name="expiry">သက်တမ်းကုန်ရက်</string>
+    <string name="no_expiry">သက်တမ်းကုန်ရက် မရှိ</string>
+    <string name="remove_expiry">သက်တမ်းကုန်ရက် ဖယ်ရန်</string>
+    <string name="expires_on">%1$s တွင် သက်တမ်းကုန်မည်</string>
+    <string name="expired">သက်တမ်းကုန်ပြီ</string>
+    <string name="expires_in_days">နောက် %1$d ရက်အတွင်း သက်တမ်းကုန်မည်</string>
+
+    <string name="server_settings">ဆာဗာဆက်တင်များ</string>
+    <string name="share_domain">မျှဝေရန် ဒိုမိန်း</string>
+    <string name="share_domain_hint">သော့လင့်ခ်များအတွက် ဒိုမိန်း၊ ဥပမာ sg.example.com။ ဗလာထားလျှင် ဆာဗာ IP ကို သုံးမည်။ IP ပြောင်းလည်း သော့တွေ ဆက်သုံးလို့ရအောင် လင့်ခ်မှာ ဒီဒိုမိန်းကို သုံးပါတယ်။</string>
+    <string name="share_domain_invalid">ဒိုမိန်းအလွတ်သာ ရိုက်ပါ၊ http:// နဲ့ port မပါရပါ။</string>
+
+    <string name="no_servers">ဆာဗာ မရှိသေးပါ</string>
+    <string name="no_servers_hint">သော့ထုတ်ဖို့ Outline ဆာဗာအသစ် ထည့်ပါ။</string>
+    <string name="no_keys">သော့ မရှိသေးပါ</string>
+    <string name="no_keys_hint">သော့အသစ်ထုတ်ရန် “သော့အသစ်ထုတ်ရန်” ကို နှိပ်ပါ — တစ်ချက်နှိပ်ရုံပါပဲ။</string>
+    <string name="no_keys_match">ရှာတာနဲ့ ကိုက်တဲ့ သော့ မရှိပါ။</string>
+    <string name="keys_count">သော့ %1$d ခု</string>
+    <string name="used_of_limit">%2$s ထဲက %1$s သုံးပြီးပြီ</string>
+    <string name="used">%1$s သုံးပြီးပြီ</string>
+    <string name="unknown_usage">သုံးစွဲမှု မသိပါ</string>
+
+    <string name="error_invalid_url">Management API URL ပုံစံ မမှန်ပါ။ https:// နဲ့ စပြီး port နဲ့ secret ပါရပါမယ်။</string>
+    <string name="error_ss_link">ဒါက သော့လင့်ခ် (ss://) ပါ၊ ဆာဗာ မဟုတ်ပါ။ Installer က ပေးတဲ့ Management API URL ကို ကပ်ပါ။</string>
+    <string name="error_cert">Certificate ကို မယုံကြည်ပါ။ ဒီဆာဗာအတွက် “Self-signed certificate ကို ယုံကြည်ရန်” ကို ဖွင့်ပါ၊ သို့မဟုတ် certificate fingerprint ပါတဲ့ installer JSON ကို ကပ်ပါ။</string>
+    <string name="error_unreachable">ဆာဗာကို ဆက်သွယ်၍ မရပါ — လိပ်စာ၊ port နဲ့ အင်တာနက်ကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
+    <string name="error_wrong_secret">Management URL သို့မဟုတ် secret မှားနေပါတယ် (ဆာဗာက 404 ပြန်ပါတယ်)။</string>
+    <string name="error_generic">တစ်ခုခု မှားသွားပါတယ်။ URL ကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
+    <string name="error_refresh">အသစ်ပြန်ယူ၍ မရပါ — နောက်ဆုံး သိမ်းထားတဲ့ စာရင်းကို ပြနေပါတယ်။</string>
+    <string name="error_create_key">သော့ထုတ်၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
+    <string name="error_rename">အမည်ပြောင်း၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
+    <string name="error_delete">ဖျက်၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
+    <string name="error_limit">ကန့်သတ်ချက် သတ်၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
+
+    <string name="server_added">ဆာဗာ ထည့်ပြီးပါပြီ</string>
+    <string name="key_created">သော့ ထုတ်ပြီးပါပြီ: %1$s</string>
+    <string name="key_deleted">သော့ ဖျက်ပြီးပါပြီ</string>
+    <string name="server_deleted">ဆာဗာ ဖယ်ပြီးပါပြီ</string>
+
+    <string name="language">ဘာသာစကား</string>
+    <string name="language_burmese">မြန်မာ</string>
+    <string name="language_english">English</string>
+    <string name="language_system">ဖုန်းဆက်တင် အတိုင်း</string>
+
+    <string name="backup">အရန်သိမ်းခြင်းနှင့် ပြန်ယူခြင်း</string>
+    <string name="backup_title">အရန်သိမ်းခြင်းနှင့် ပြန်ယူခြင်း</string>
+    <string name="backup_export">အရန်ဖိုင် ထုတ်ရန် (JSON)</string>
+    <string name="backup_import">အရန်ဖိုင် ပြန်သွင်းရန် (JSON)</string>
+    <string name="backup_warning">သတိပြုရန်- အရန်ဖိုင်ထဲမှာ Management API URL များ ပါပါတယ် — ဖိုင်ရတဲ့သူဟာ ဆာဗာကို အပြည့်အဝ ထိန်းချုပ်နိုင်ပါတယ်။ လျှို့ဝှက်ထားပါ၊ ဘယ်သူ့ကိုမှ မမျှဝေပါနဲ့။</string>
+    <string name="backup_exported">အရန်ဖိုင် ထုတ်ပြီးပါပြီ</string>
+    <string name="backup_imported">အရန်ဖိုင် ပြန်သွင်းပြီးပါပြီ: ဆာဗာ %1$d ခု ထည့်ပြီးပါပြီ</string>
+    <string name="backup_import_failed">အဲဒီအရန်ဖိုင်ကို ဖတ်၍ မရပါ။</string>
+    <string name="backup_import_partial">ဆာဗာ %1$d ခု သွင်းပြီးပါပြီ၊ %2$d ခု မအောင်ပါ (ဆာဗာ ဆက်သွယ်၍ မရခြင်း သို့မဟုတ် URL မှားနေခြင်း)။</string>
+</resources>

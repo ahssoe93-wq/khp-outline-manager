@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Launcher icon background: the dark navy of the user's icon design. -->
+    <color name="ic_launcher_background">#121945</color>
+</resources>

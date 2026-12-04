@@ -1,0 +1,200 @@
+package com.khp.outline.manager.api
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+
+/**
+ * Outline Server Management API client (Shadowbox API), implemented from the
+ * API brief: endpoints verified against the official Outline docs and the
+ * reference app's behaviour. Only the confirmed endpoints are used:
+ *
+ *   GET    /server
+ *   GET    /access-keys
+ *   POST   /access-keys
+ *   PUT    /access-keys/{id}/name
+ *   PUT    /access-keys/{id}/data-limit
+ *   DELETE /access-keys/{id}/data-limit
+ *   DELETE /access-keys/{id}
+ *   GET    /metrics/transfer
+ *
+ * Auth is the Management API URL itself (the secret path segment is the
+ * credential) — no Authorization header, no login call. A wrong secret
+ * surfaces as HTTP 404. The API URL is never logged.
+ *
+ * Unverified endpoints (metrics on/off, /server/info, hostname changes) are
+ * deliberately NOT implemented in v1.
+ */
+class OutlineApi {
+
+    private val clients = mutableMapOf<TrustMode, OkHttpClient>()
+
+    private fun clientFor(mode: TrustMode): OkHttpClient = synchronized(clients) {
+        clients.getOrPut(mode) {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+            when (mode) {
+                TrustMode.SystemTrust -> Unit // default system trust
+                TrustMode.TrustAll, is TrustMode.PinSha256 -> {
+                    val (context, trustManager) = CertTrust.sslContextFor(mode)
+                    builder.sslSocketFactory(context.socketFactory, trustManager)
+                    // The cert is self-signed for an IP/hostname the system
+                    // cannot verify; trust is decided by the mode above.
+                    builder.hostnameVerifier { _, _ -> true }
+                }
+            }
+            builder.build()
+        }
+    }
+
+    private fun base(apiUrl: String): String = apiUrl.trim().trimEnd('/')
+
+    @Throws(IOException::class)
+    private fun request(
+        apiUrl: String,
+        mode: TrustMode,
+        method: String,
+        path: String,
+        jsonBody: JSONObject? = null,
+    ): String? {
+        val url = base(apiUrl) + path
+        val body = jsonBody?.toString()?.toRequestBody("application/json".toMediaType())
+        val reqBuilder = Request.Builder().url(url)
+        when (method) {
+            "GET" -> reqBuilder.get()
+            "POST" -> reqBuilder.post(body ?: "".toRequestBody(null))
+            "PUT" -> reqBuilder.put(body ?: "".toRequestBody(null))
+            "DELETE" -> if (body != null) reqBuilder.delete(body) else reqBuilder.delete()
+            else -> throw IllegalArgumentException("Unsupported method $method")
+        }
+        clientFor(mode).newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                if (resp.code == 404) throw WrongSecretException()
+                throw IOException("HTTP ${resp.code} for $method $path")
+            }
+            return resp.body?.string()
+        }
+    }
+
+    /** GET /server — validates the URL and returns the server's display name. */
+    @Throws(IOException::class)
+    fun getServer(apiUrl: String, mode: TrustMode): ServerInfo {
+        val raw = request(apiUrl, mode, "GET", "/server")
+            ?: throw IOException("Empty response from /server")
+        val json = JSONObject(raw)
+        return ServerInfo(
+            name = json.optString("name", ""),
+            serverId = json.optString("serverId", ""),
+        )
+    }
+
+    /** GET /access-keys — list. Unknown fields are ignored (org.json is lenient). */
+    @Throws(IOException::class)
+    fun getKeys(apiUrl: String, mode: TrustMode): List<RemoteKey> {
+        val raw = request(apiUrl, mode, "GET", "/access-keys")
+            ?: throw IOException("Empty response from /access-keys")
+        val keys = mutableListOf<RemoteKey>()
+        val arr: JSONArray = JSONObject(raw).optJSONArray("accessKeys") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val limitObj = o.optJSONObject("dataLimit")
+            keys += RemoteKey(
+                id = o.optString("id", ""),
+                name = o.optString("name", ""),
+                accessUrl = o.optString("accessUrl", ""),
+                dataLimitBytes = if (!o.isNull("dataLimit")) limitObj?.optLong("bytes") else null,
+            )
+        }
+        return keys
+    }
+
+    /** GET /metrics/transfer — bytes per key id. Failure must never fail a refresh. */
+    fun getTransfer(apiUrl: String, mode: TrustMode): Map<String, Long> {
+        return try {
+            val raw = request(apiUrl, mode, "GET", "/metrics/transfer") ?: return emptyMap()
+            val map = mutableMapOf<String, Long>()
+            val obj = JSONObject(raw).optJSONObject("bytesTransferredByUserId") ?: return emptyMap()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                map[id] = obj.optLong(id, 0L)
+            }
+            map
+        } catch (e: Exception) {
+            emptyMap() // metrics failure is swallowed by design (see brief §1.6)
+        }
+    }
+
+    /** POST /access-keys — creates a key, optionally with a name in the body. */
+    @Throws(IOException::class)
+    fun createKey(apiUrl: String, mode: TrustMode, name: String?): RemoteKey {
+        val body = if (name.isNullOrBlank()) null else JSONObject().put("name", name)
+        val raw = request(apiUrl, mode, "POST", "/access-keys", body)
+            ?: throw IOException("Empty response from POST /access-keys")
+        val o = JSONObject(raw)
+        val limitObj = o.optJSONObject("dataLimit")
+        return RemoteKey(
+            id = o.optString("id", ""),
+            name = o.optString("name", ""),
+            accessUrl = o.optString("accessUrl", ""),
+            dataLimitBytes = if (o.has("dataLimit")) limitObj?.optLong("bytes") else null,
+        )
+    }
+
+    /** PUT /access-keys/{id}/name — 204 on success. */
+    @Throws(IOException::class)
+    fun renameKey(apiUrl: String, mode: TrustMode, keyId: String, name: String) {
+        request(apiUrl, mode, "PUT", "/access-keys/$keyId/name", JSONObject().put("name", name))
+    }
+
+    /** PUT /access-keys/{id}/data-limit — bytes. */
+    @Throws(IOException::class)
+    fun setDataLimit(apiUrl: String, mode: TrustMode, keyId: String, bytes: Long) {
+        val body = JSONObject().put("limit", JSONObject().put("bytes", bytes))
+        request(apiUrl, mode, "PUT", "/access-keys/$keyId/data-limit", body)
+    }
+
+    /** DELETE /access-keys/{id}/data-limit. */
+    @Throws(IOException::class)
+    fun removeDataLimit(apiUrl: String, mode: TrustMode, keyId: String) {
+        request(apiUrl, mode, "DELETE", "/access-keys/$keyId/data-limit")
+    }
+
+    /** DELETE /access-keys/{id} — 204 on success. */
+    @Throws(IOException::class)
+    fun deleteKey(apiUrl: String, mode: TrustMode, keyId: String) {
+        request(apiUrl, mode, "DELETE", "/access-keys/$keyId")
+    }
+
+    /** Map a raw failure to the user-facing error kind (see brief §1.9). */
+    fun classifyError(e: Exception): ApiError = when (e) {
+        is WrongSecretException -> ApiError.WrongSecret
+        is SSLException -> ApiError.Certificate
+        is IOException -> ApiError.Unreachable
+        else -> ApiError.Generic
+    }
+}
+
+data class ServerInfo(val name: String, val serverId: String)
+
+data class RemoteKey(
+    val id: String,
+    val name: String,
+    val accessUrl: String,
+    val dataLimitBytes: Long?,
+)
+
+/** The server answered 404 — in this API that means a wrong URL/secret. */
+class WrongSecretException : IOException("Server answered 404 (wrong Management URL/secret)")
+
+enum class ApiError {
+    WrongSecret, Certificate, Unreachable, Generic,
+}
