@@ -143,27 +143,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addServer(rawInput: String, trustSelfSigned: Boolean, onDone: (Boolean, Int?) -> Unit) {
+    fun addServer(rawInput: String, trustSelfSigned: Boolean, onDone: (Boolean, Int?, String?) -> Unit) {
         viewModelScope.launch {
             val trimmed = rawInput.trim()
             if (trimmed.startsWith("ss://")) {
-                onDone(false, R.string.error_ss_link)
+                onDone(false, R.string.error_ss_link, null)
                 return@launch
             }
             if (repo.parseServerInput(trimmed) == null || !repo.isPlausibleApiUrl(
                     repo.parseServerInput(trimmed)?.apiUrl ?: "",
                 )
             ) {
-                onDone(false, R.string.error_invalid_url)
+                onDone(false, R.string.error_invalid_url, null)
                 return@launch
             }
             when (val result = repo.addServer(trimmed, trustSelfSigned)) {
                 is AddServerResult.Added -> {
                     _toast.emit(ToastMsg(R.string.server_added))
-                    onDone(true, null)
+                    onDone(true, null, null)
                     selectServer(result.serverId)
                 }
-                is AddServerResult.Failed -> onDone(false, errorRes(result.error))
+                is AddServerResult.Failed -> onDone(false, errorRes(result.error), result.details)
             }
         }
     }
@@ -172,6 +172,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ApiError.WrongSecret -> R.string.error_wrong_secret
         ApiError.Certificate -> R.string.error_cert
         ApiError.Unreachable -> R.string.error_unreachable
+        ApiError.ParseError -> R.string.error_parse
+        ApiError.Storage -> R.string.error_storage
         ApiError.Generic -> R.string.error_generic
     }
 

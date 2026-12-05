@@ -40,7 +40,7 @@ data class ServerRow(
 
 sealed class AddServerResult {
     data class Added(val serverId: String) : AddServerResult()
-    data class Failed(val error: ApiError) : AddServerResult()
+    data class Failed(val error: ApiError, val details: String? = null) : AddServerResult()
 }
 
 /**
@@ -87,36 +87,13 @@ class OutlineRepository(
     )
 
     /** Parse pasted input: bare Management API URL, or installer JSON. */
-    data class ParsedServerInput(val apiUrl: String, val certSha256: String?)
+    fun parseServerInput(rawInput: String): ParsedServerInput? = ServerInput.parse(rawInput)
 
-    fun parseServerInput(rawInput: String): ParsedServerInput? {
-        val input = rawInput.trim()
-        if (input.isEmpty()) return null
-        if (input.startsWith("ss://")) return null // a key link is not a server
-        if (input.startsWith("{")) {
-            return try {
-                val json = JSONObject(input)
-                val apiUrl = json.optString("apiUrl", "").trim()
-                if (apiUrl.isEmpty()) null
-                else ParsedServerInput(apiUrl, json.optString("certSha256", "").ifEmpty { null })
-            } catch (e: Exception) {
-                null
-            }
-        }
-        return ParsedServerInput(input, null)
-    }
+    fun isPlausibleApiUrl(apiUrl: String): Boolean = ServerInput.isPlausibleApiUrl(apiUrl)
 
-    fun isPlausibleApiUrl(apiUrl: String): Boolean {
-        if (!apiUrl.startsWith("https://")) return false
-        val rest = apiUrl.removePrefix("https://")
-        // host:port/secret — needs a port and a secret path segment
-        val slash = rest.indexOf('/')
-        if (slash <= 0) return false
-        val hostPort = rest.substring(0, slash)
-        val secret = rest.substring(slash + 1)
-        if (secret.isBlank() || !hostPort.contains(':')) return false
-        return true
-    }
+    /** Short "Class: message" for the error-details line (never the URL/secret). */
+    private fun detailOf(e: Exception): String =
+        "${e.javaClass.simpleName}: ${e.message ?: ""}".trim().take(200)
 
     /** Add + validate a server (GET /server). Returns the new server id or the error. */
     suspend fun addServer(rawInput: String, trustSelfSigned: Boolean): AddServerResult {
@@ -131,7 +108,8 @@ class OutlineRepository(
         val info = try {
             api.getServer(parsed.apiUrl, mode)
         } catch (e: Exception) {
-            return AddServerResult.Failed(api.classifyError(e))
+            android.util.Log.e("KHP-Outline", "addServer: getServer failed", e)
+            return AddServerResult.Failed(api.classifyError(e), detailOf(e))
         }
         val id = UUID.randomUUID().toString()
         val host = parsed.apiUrl.removePrefix("https://").substringBefore('/').substringBefore(':')
@@ -144,8 +122,15 @@ class OutlineRepository(
             serverName = info.name,
             createdAt = System.currentTimeMillis(),
         )
-        secureStore.putApiUrl(id, parsed.apiUrl)
-        db.serverDao().upsert(entity)
+        try {
+            secureStore.putApiUrl(id, parsed.apiUrl)
+            db.serverDao().upsert(entity)
+        } catch (e: Exception) {
+            // The server answered OK but the phone could not save it. This used
+            // to escape as an uncaught exception (app crash, no error shown).
+            android.util.Log.e("KHP-Outline", "addServer: save failed", e)
+            return AddServerResult.Failed(ApiError.Storage, detailOf(e))
+        }
         return AddServerResult.Added(id)
     }
 

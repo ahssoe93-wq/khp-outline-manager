@@ -178,6 +178,7 @@ class OutlineApi {
     fun classifyError(e: Exception): ApiError = when (e) {
         is WrongSecretException -> ApiError.WrongSecret
         is SSLException -> ApiError.Certificate
+        is org.json.JSONException -> ApiError.ParseError
         is IOException -> ApiError.Unreachable
         else -> ApiError.Generic
     }
@@ -196,5 +197,5 @@ data class RemoteKey(
 class WrongSecretException : IOException("Server answered 404 (wrong Management URL/secret)")
 
 enum class ApiError {
-    WrongSecret, Certificate, Unreachable, Generic,
+    WrongSecret, Certificate, Unreachable, Generic, ParseError, Storage,
 }

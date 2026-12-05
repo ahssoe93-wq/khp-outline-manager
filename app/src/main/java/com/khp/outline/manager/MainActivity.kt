@@ -691,6 +691,7 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
     var input by remember { mutableStateOf("") }
     var trust by remember { mutableStateOf(true) }
     var errorRes by remember { mutableStateOf<Int?>(null) }
+    var errorDetails by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -701,7 +702,7 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { input = it; errorRes = null },
+                    onValueChange = { input = it; errorRes = null; errorDetails = null },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.api_url_label)) },
                     singleLine = false,
@@ -716,6 +717,10 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                 if (errorRes != null) {
                     Spacer(Modifier.height(8.dp))
                     Text(text = stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
+                    if (errorDetails != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(text = errorDetails!!, color = KhpColors.Red, fontSize = 12.sp)
+                    }
                 }
             }
         },
@@ -723,9 +728,9 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
             Button(
                 onClick = {
                     busy = true
-                    vm.addServer(input, trust) { ok, err ->
+                    vm.addServer(input, trust) { ok, err, details ->
                         busy = false
-                        if (ok) onDismiss() else errorRes = err
+                        if (ok) onDismiss() else { errorRes = err; errorDetails = details }
                     }
                 },
                 enabled = !busy,

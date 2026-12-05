@@ -75,6 +75,8 @@
     <string name="error_unreachable">Server unreachable — check the address, port and network, then try again.</string>
     <string name="error_wrong_secret">Wrong Management URL or secret (server answered 404).</string>
     <string name="error_generic">Something went wrong. Check the URL and try again.</string>
+    <string name="error_parse">The server answered, but its reply could not be read. Check the server and try again.</string>
+    <string name="error_storage">The server answered OK, but the phone could not save it. Try again.</string>
     <string name="error_refresh">Could not refresh — showing the last saved list.</string>
     <string name="error_create_key">Could not create the key. Try again.</string>
     <string name="error_rename">Could not rename. Try again.</string>

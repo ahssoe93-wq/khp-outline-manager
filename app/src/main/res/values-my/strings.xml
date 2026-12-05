@@ -75,6 +75,8 @@
     <string name="error_unreachable">ဆာဗာကို ဆက်သွယ်၍ မရပါ — လိပ်စာ၊ port နဲ့ အင်တာနက်ကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
     <string name="error_wrong_secret">Management URL သို့မဟုတ် secret မှားနေပါတယ် (ဆာဗာက 404 ပြန်ပါတယ်)။</string>
     <string name="error_generic">တစ်ခုခု မှားသွားပါတယ်။ URL ကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
+    <string name="error_parse">ဆာဗာက အဖြေပေးပေမယ့် အဖြေကို ဖတ်လို့မရဘူး။ ဆာဗာကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
+    <string name="error_storage">ဆာဗာက အိုကေပေမယ့် ဖုန်းထဲ သိမ်းလို့မရဘူး။ ပြန်ကြိုးစားပါ။</string>
     <string name="error_refresh">အသစ်ပြန်ယူ၍ မရပါ — နောက်ဆုံး သိမ်းထားတဲ့ စာရင်းကို ပြနေပါတယ်။</string>
     <string name="error_create_key">သော့ထုတ်၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
     <string name="error_rename">အမည်ပြောင်း၍ မရပါ။ ပြန်ကြိုးစားပါ။</string>
