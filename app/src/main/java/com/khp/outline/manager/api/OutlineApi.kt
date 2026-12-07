@@ -1,5 +1,7 @@
 package com.khp.outline.manager.api
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -57,8 +59,19 @@ class OutlineApi {
 
     private fun base(apiUrl: String): String = apiUrl.trim().trimEnd('/')
 
+    /**
+     * v1.0.2 — the blocking OkHttp execute() MUST run on Dispatchers.IO.
+     * v1.0.0/v1.0.1 executed it on the caller's thread: from the ViewModel
+     * that is Dispatchers.Main, where Android throws
+     * NetworkOnMainThreadException (a RuntimeException, so classifyError
+     * mapped it to ApiError.Generic) in EVERY trust mode, even though the
+     * server was up and Chrome reached it. The v1.0.1 retest still failed
+     * with exactly that exception — the TLS fixes were aimed at the wrong
+     * layer. All public API methods are therefore suspend functions; call
+     * them from a coroutine (the repository already does).
+     */
     @Throws(IOException::class)
-    private fun request(
+    private suspend fun request(
         apiUrl: String,
         mode: TrustMode,
         method: String,
@@ -75,18 +88,20 @@ class OutlineApi {
             "DELETE" -> if (body != null) reqBuilder.delete(body) else reqBuilder.delete()
             else -> throw IllegalArgumentException("Unsupported method $method")
         }
-        clientFor(mode).newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                if (resp.code == 404) throw WrongSecretException()
-                throw IOException("HTTP ${resp.code} for $method $path")
+        return withContext(Dispatchers.IO) {
+            clientFor(mode).newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 404) throw WrongSecretException()
+                    throw IOException("HTTP ${resp.code} for $method $path")
+                }
+                resp.body?.string()
             }
-            return resp.body?.string()
         }
     }
 
     /** GET /server — validates the URL and returns the server's display name. */
     @Throws(IOException::class)
-    fun getServer(apiUrl: String, mode: TrustMode): ServerInfo {
+    suspend fun getServer(apiUrl: String, mode: TrustMode): ServerInfo {
         val raw = request(apiUrl, mode, "GET", "/server")
             ?: throw IOException("Empty response from /server")
         val json = JSONObject(raw)
@@ -98,7 +113,7 @@ class OutlineApi {
 
     /** GET /access-keys — list. Unknown fields are ignored (org.json is lenient). */
     @Throws(IOException::class)
-    fun getKeys(apiUrl: String, mode: TrustMode): List<RemoteKey> {
+    suspend fun getKeys(apiUrl: String, mode: TrustMode): List<RemoteKey> {
         val raw = request(apiUrl, mode, "GET", "/access-keys")
             ?: throw IOException("Empty response from /access-keys")
         val keys = mutableListOf<RemoteKey>()
@@ -117,7 +132,7 @@ class OutlineApi {
     }
 
     /** GET /metrics/transfer — bytes per key id. Failure must never fail a refresh. */
-    fun getTransfer(apiUrl: String, mode: TrustMode): Map<String, Long> {
+    suspend fun getTransfer(apiUrl: String, mode: TrustMode): Map<String, Long> {
         return try {
             val raw = request(apiUrl, mode, "GET", "/metrics/transfer") ?: return emptyMap()
             val map = mutableMapOf<String, Long>()
@@ -135,7 +150,7 @@ class OutlineApi {
 
     /** POST /access-keys — creates a key, optionally with a name in the body. */
     @Throws(IOException::class)
-    fun createKey(apiUrl: String, mode: TrustMode, name: String?): RemoteKey {
+    suspend fun createKey(apiUrl: String, mode: TrustMode, name: String?): RemoteKey {
         val body = if (name.isNullOrBlank()) null else JSONObject().put("name", name)
         val raw = request(apiUrl, mode, "POST", "/access-keys", body)
             ?: throw IOException("Empty response from POST /access-keys")
@@ -151,26 +166,26 @@ class OutlineApi {
 
     /** PUT /access-keys/{id}/name — 204 on success. */
     @Throws(IOException::class)
-    fun renameKey(apiUrl: String, mode: TrustMode, keyId: String, name: String) {
+    suspend fun renameKey(apiUrl: String, mode: TrustMode, keyId: String, name: String) {
         request(apiUrl, mode, "PUT", "/access-keys/$keyId/name", JSONObject().put("name", name))
     }
 
     /** PUT /access-keys/{id}/data-limit — bytes. */
     @Throws(IOException::class)
-    fun setDataLimit(apiUrl: String, mode: TrustMode, keyId: String, bytes: Long) {
+    suspend fun setDataLimit(apiUrl: String, mode: TrustMode, keyId: String, bytes: Long) {
         val body = JSONObject().put("limit", JSONObject().put("bytes", bytes))
         request(apiUrl, mode, "PUT", "/access-keys/$keyId/data-limit", body)
     }
 
     /** DELETE /access-keys/{id}/data-limit. */
     @Throws(IOException::class)
-    fun removeDataLimit(apiUrl: String, mode: TrustMode, keyId: String) {
+    suspend fun removeDataLimit(apiUrl: String, mode: TrustMode, keyId: String) {
         request(apiUrl, mode, "DELETE", "/access-keys/$keyId/data-limit")
     }
 
     /** DELETE /access-keys/{id} — 204 on success. */
     @Throws(IOException::class)
-    fun deleteKey(apiUrl: String, mode: TrustMode, keyId: String) {
+    suspend fun deleteKey(apiUrl: String, mode: TrustMode, keyId: String) {
         request(apiUrl, mode, "DELETE", "/access-keys/$keyId")
     }
 

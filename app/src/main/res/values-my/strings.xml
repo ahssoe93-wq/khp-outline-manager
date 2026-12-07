@@ -13,7 +13,7 @@
     <string name="search_label">ရှာရန်</string>
     <string name="settings">ဆက်တင်များ</string>
     <string name="about">အကြောင်း</string>
-    <string name="about_text">KHP Outline Manager v1.0.0 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="about_text">KHP Outline Manager v1.0.2 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
 
     <string name="add_server_title">ဆာဗာထည့်ရန်</string>
     <string name="add_server_hint">Management API URL ကို ကပ်ပါ၊ ဥပမာ https://1.2.3.4:8443/SECRET — သို့မဟုတ် installer JSON {\"apiUrl\": …, \"certSha256\": …} ကို ကပ်ပါ</string>

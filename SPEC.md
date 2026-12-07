@@ -55,3 +55,41 @@ Research brief (API reference + Keeper architecture): `research/API_BRIEF.md` (w
 - This build is already ordered by the user ("အခုစမ်းကြည့်မလား" 2026-12-05 ~05:23) — build it.
 - Design approval is never a build order — but this build IS ordered, so build it.
 - Do not message the user directly — the parent agent delivers to him.
+
+## v1.0.2 — Add Server main-thread fix (user resume order 2026-12-08 03:21)
+- ROOT CAUSE (proven, not guessed): Add Server ran the blocking OkHttp
+  `execute()` on the caller's thread. From the ViewModel that is
+  `viewModelScope` = Dispatchers.Main, where Android throws
+  `NetworkOnMainThreadException` (a `RuntimeException`, so
+  `OutlineApi.classifyError` mapped it to `ApiError.Generic` — "Something
+  went wrong") in EVERY trust mode, even though the server was up and
+  Chrome reached it. Proof chain: `MainActivity` Add dialog
+  → `MainViewModel.addServer` (`viewModelScope.launch`, Main)
+  → `OutlineRepository.addServer` (no dispatcher switch)
+  → `OutlineApi.getServer` → `request()` → blocking `execute()`;
+  `grep Dispatchers` over `app/src/main` found ZERO dispatcher switches.
+  The v1.0.1 retest still failed with exactly that exception — the v1.0.1
+  TLS fixes (TlsApiTest proves TLS itself works) were aimed at the wrong
+  layer. INTERNET permission is present in the manifest (ruled out).
+- FIX: `OutlineApi.request()` now runs the blocking call inside
+  `withContext(Dispatchers.IO)`; all public API methods became `suspend`
+  functions. `OutlineRepository` methods that do blocking I/O
+  (addServer, refreshServer, createKey, renameKey, deleteKey,
+  setDataLimit, buildBackup, importBackup, deleteServer) also wrap their
+  bodies in `withContext(Dispatchers.IO)` — this also moves the
+  EncryptedSharedPreferences (Keystore/disk) I/O off Main. The v1.0.1
+  real-error display (exception class + message under the generic text,
+  `detailOf`, shown in `MainActivity` Add dialog) is kept unchanged.
+- TESTS: new `MainThreadApiTest` (2 tests: plain HTTP + real-TLS TrustAll)
+  calls the client from a single-thread dispatcher ("main-sim") while the
+  server delays its response 3s; a probe coroutine on the same thread must
+  finish while the call is still in flight. Verified it FAILS (2/2) on the
+  pre-fix code and PASSES on the fix. Existing `OutlineApiTest` /
+  `TlsApiTest` call sites updated to `runBlocking` for the suspend API.
+- VERSION: versionCode 3, versionName 1.0.2.
+- NOT YET VERIFIED: Add Server on a physical phone against the live
+  SG-GIFT Outline server (its Management API secret is held by the user,
+  never recorded) — the user must confirm Add Server works after
+  installing this build. End-to-end coverage here: real local TLS server
+  (self-signed cert, real Outline API JSON shapes) + the dispatcher
+  regression test above.

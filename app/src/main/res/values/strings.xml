@@ -13,7 +13,7 @@
     <string name="search_label">Search</string>
     <string name="settings">Settings</string>
     <string name="about">About</string>
-    <string name="about_text">KHP Outline Manager v1.0.0 — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
+    <string name="about_text">KHP Outline Manager v1.0.2 — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
 
     <string name="add_server_title">Add server</string>
     <string name="add_server_hint">Paste the Management API URL, e.g. https://1.2.3.4:8443/SECRET — or paste the installer JSON {\"apiUrl\": …, \"certSha256\": …}</string>

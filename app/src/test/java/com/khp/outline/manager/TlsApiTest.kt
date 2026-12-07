@@ -4,6 +4,7 @@ import com.khp.outline.manager.api.ApiError
 import com.khp.outline.manager.api.CertTrust
 import com.khp.outline.manager.api.OutlineApi
 import com.khp.outline.manager.api.TrustMode
+import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -76,10 +77,14 @@ class TlsApiTest {
         )
     }
 
-    /** Runs [block], prints the exact exception, and rethrows it for the test. */
-    private fun <T> runAndReport(label: String, block: () -> T): T {
+    /**
+     * Runs [block], prints the exact exception, and rethrows it for the test.
+     * v1.0.2: the API methods are suspend functions, so the block runs in
+     * runBlocking here (the test thread stands in for the caller).
+     */
+    private fun <T> runAndReport(label: String, block: suspend () -> T): T {
         return try {
-            val result = block()
+            val result = runBlocking { block() }
             println("TLS-TEST [$label] OK: $result")
             result
         } catch (e: Throwable) {
