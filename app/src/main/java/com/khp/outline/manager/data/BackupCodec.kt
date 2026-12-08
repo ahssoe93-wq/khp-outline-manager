@@ -56,6 +56,34 @@ object BackupCodec {
 
     // ---------- v2 export ----------
 
+    /**
+     * v1.0.7: export exactly ONE server — a v2 file with a one-element
+     * server list, same format as [exportFull]. One file per server, so
+     * only the dead server is restored and the others stay untouched.
+     * Thin wrapper; the restore loop already iterates file.servers, so a
+     * one-server file imports cleanly.
+     */
+    fun exportSingleServer(server: FullBackupServer): String = exportFull(listOf(server))
+
+    /** v1.0.7: `2026-12-09_21-00` — shared by backup filenames and TG captions. */
+    fun backupTimestamp(timestampMs: Long): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm", java.util.Locale.US)
+            .format(java.util.Date(timestampMs))
+
+    /**
+     * v1.0.7: per-server backup filename, e.g.
+     * `outline_SG-FREE_2026-12-09_21-00.json`. The server name is
+     * sanitised for filenames (anything outside A–Z a–z 0–9 . _ - becomes
+     * one `_`); a blank name falls back to `server`.
+     */
+    fun backupFileName(serverName: String, timestampMs: Long): String {
+        val safe = serverName.trim().ifEmpty { "server" }
+            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .trim('_', '.')
+            .ifEmpty { "server" }
+        return "outline_${safe}_${backupTimestamp(timestampMs)}.json"
+    }
+
     fun exportFull(servers: List<FullBackupServer>): String {
         val arr = JSONArray()
         for (s in servers) {

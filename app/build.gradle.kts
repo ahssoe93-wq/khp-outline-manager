@@ -13,8 +13,8 @@ android {
         applicationId = "com.khp.outline.manager"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -40,6 +40,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -63,6 +64,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.zxing.core)
     implementation(libs.androidx.security.crypto)
+    // v1.0.7: daily auto-backup to Telegram (WorkManager periodic work).
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     testImplementation(libs.junit)
     testImplementation(libs.mockwebserver)

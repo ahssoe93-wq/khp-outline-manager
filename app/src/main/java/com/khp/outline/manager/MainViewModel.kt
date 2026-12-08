@@ -5,14 +5,25 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.khp.outline.manager.api.ApiError
+import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
+import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.data.loadAutoBackupSettings
+import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.KeyPresets
+import com.khp.outline.manager.domain.SharedPrefsUsageSnapshotStore
+import com.khp.outline.manager.domain.SsLink
+import com.khp.outline.manager.domain.UsageAlert
+import com.khp.outline.manager.domain.UsageRow
+import com.khp.outline.manager.domain.checkAndRecordAlerts
 import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
+import com.khp.outline.manager.worker.sendServerBackup
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -23,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class SortMode { Newest, Traffic, Name, Expiry }
 
@@ -150,6 +162,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _keysForSelected = MutableStateFlow<List<KeyRow>>(emptyList())
     val keysForSelected: StateFlow<List<KeyRow>> = _keysForSelected.asStateFlow()
 
+    /** v1.0.7: today's sales for the selected server (the today-only summary). */
+    private val _salesToday = MutableStateFlow<List<SaleRecord>>(emptyList())
+    val salesToday: StateFlow<List<SaleRecord>> = _salesToday.asStateFlow()
+
+    /** v1.0.7: every sale, all servers (the Daily Sales screen). */
+    private val _allSales = MutableStateFlow<List<SaleRecord>>(emptyList())
+    val allSales: StateFlow<List<SaleRecord>> = _allSales.asStateFlow()
+
+    /** v1.0.7: live usage alerts (near limit / fast use), all servers. */
+    private val _usageAlerts = MutableStateFlow<List<UsageAlert>>(emptyList())
+    val usageAlerts: StateFlow<List<UsageAlert>> = _usageAlerts.asStateFlow()
+
+    private val usageSnapshotStore by lazy { SharedPrefsUsageSnapshotStore(getApplication()) }
+
+    /** Today's sales for one server (the today-only summary). */
+    fun loadSalesToday(serverId: String) {
+        viewModelScope.launch { _salesToday.value = repo.getSalesToday(serverId) }
+    }
+
+    /** Every sale, all servers (the Daily Sales screen). */
+    fun loadAllSales() {
+        viewModelScope.launch { _allSales.value = repo.getAllSales() }
+    }
+
+    /**
+     * v1.0.7: usage alerts, once per refresh. Reads the cached keys so it
+     * also works when the refresh itself failed (offline).
+     */
+    fun checkUsageAlerts(serverId: String? = null) {
+        viewModelScope.launch {
+            val app = getApplication<Application>() as App
+            val servers = if (serverId != null) {
+                listOfNotNull(app.db.serverDao().getById(serverId))
+            } else {
+                app.db.serverDao().getAll()
+            }
+            val rows = mutableListOf<UsageRow>()
+            for (server in servers) {
+                for (key in app.db.keyDao().getForServer(server.id)) {
+                    rows += UsageRow(server.id, key.keyId, key.name, key.trafficBytes, key.dataLimitBytes)
+                }
+            }
+            _usageAlerts.value = withContext(Dispatchers.IO) {
+                checkAndRecordAlerts(rows, usageSnapshotStore)
+            }
+        }
+    }
+
     private var keysJob: kotlinx.coroutines.Job? = null
 
     init {
@@ -223,6 +283,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (result.isFailure) {
                 _toast.emit(ToastMsg(R.string.error_refresh))
             }
+            checkUsageAlerts(serverId)
         }
     }
 
@@ -232,6 +293,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val failed = repo.refreshAll()
             _isRefreshing.value = false
             if (failed > 0) _toast.emit(ToastMsg(R.string.error_refresh))
+            checkUsageAlerts()
         }
     }
 
@@ -276,6 +338,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      *
      * v1.0.4: [name] is the name typed in Add key; blank falls back to the
      * auto name.
+     *
+     * v1.0.7: [termMonths] is the sold preset term (recorded on the sale);
+     * [dontCount]/[isTelegram]/[isViber] are the Add-key boxes. [onCreated]
+     * receives the new key's row (for Create &amp; Copy); [toastOnCreate]
+     * lets the caller show its own feedback instead of the default toast.
      */
     fun createKey(
         gb: Long? = null,
@@ -283,31 +350,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         isCredit: Boolean = false,
         priceKs: Long? = null,
         name: String? = null,
+        termMonths: Int? = null,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        toastOnCreate: Boolean = true,
+        onCreated: ((KeyRow?) -> Unit)? = null,
     ) {
         val serverId = _selectedServerId.value ?: return
         if (_isCreatingKey.value) return
         viewModelScope.launch {
             _isCreatingKey.value = true
-            val newId = repo.createKey(serverId, gb, expiresAtEpochMs, isCredit, priceKs, name)
+            val newId = repo.createKey(
+                serverId, gb, expiresAtEpochMs, isCredit, priceKs, name,
+                termMonths = termMonths, dontCount = dontCount,
+                isTelegram = isTelegram, isViber = isViber,
+            )
             _isCreatingKey.value = false
             if (newId != null) {
                 _lastCreatedKeyId.value = newId
-                val row = _keysForSelected.value.firstOrNull { it.keyId == newId }
-                _toast.emit(ToastMsg(R.string.key_created, listOf(row?.displayName ?: "Key $newId")))
+                val app = getApplication<Application>() as App
+                val entity = repo.getServerEntity(serverId)
+                val key = app.db.keyDao().getForServer(serverId)
+                    .firstOrNull { it.keyId == newId }
+                val row = if (entity != null && key != null) repo.toKeyRow(entity, key)
+                else _keysForSelected.value.firstOrNull { it.keyId == newId }
+                if (toastOnCreate) {
+                    val display = row?.let { SsLink.displayName(it.displayName, it.expiresAtEpochMs) }
+                        ?: "Key $newId"
+                    _toast.emit(ToastMsg(R.string.key_created, listOf(display)))
+                }
+                loadSalesToday(serverId)
+                onCreated?.invoke(row)
             } else {
                 _toast.emit(ToastMsg(R.string.error_create_key))
             }
         }
     }
 
-    /** Tap a preset: the key is issued immediately with that preset. */
-    fun createKeyWithPreset(preset: KeyPreset, isCredit: Boolean = false, name: String? = null) {
+    /**
+     * Tap a preset: v1.0.7 — the tap only SELECTS in the dialog; the
+     * Create &amp; Copy button calls this. Expiry is night 12:00 of the
+     * expiry date (see [ExpiryInput.presetExpiryEpochMs]), NOT the
+     * v1.0.4 issue-time rule.
+     */
+    fun createKeyWithPreset(
+        preset: KeyPreset,
+        isCredit: Boolean = false,
+        name: String? = null,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        toastOnCreate: Boolean = true,
+        onCreated: ((KeyRow?) -> Unit)? = null,
+    ) {
         createKey(
             gb = preset.gb,
-            expiresAtEpochMs = preset.expiryEpochMs(),
+            expiresAtEpochMs = ExpiryInput.presetExpiryEpochMs(preset.months),
             isCredit = isCredit,
             priceKs = preset.priceKs,
             name = name,
+            termMonths = preset.months,
+            dontCount = dontCount,
+            isTelegram = isTelegram,
+            isViber = isViber,
+            toastOnCreate = toastOnCreate,
+            onCreated = onCreated,
         )
     }
 
@@ -317,7 +425,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The Edit dialog's save: rename + limit on the server, meta locally. */
+    /**
+     * The Edit dialog's save: rename + limit on the server, meta locally.
+     *
+     * v1.0.7: [renewalPreset] != null means the user changed the plan —
+     * a RENEWAL, not a plain edit: the key is extended IN PLACE (same
+     * name/password/link), the GB limit is set FRESH (never added to the
+     * remaining GB), expiry extends from the OLD expiry (or from today
+     * when it already passed) via [ExpiryInput.renewalExpiryEpochMs],
+     * and the renewal is recorded as a sale on today — unless it is an
+     * unpaid credit renewal (then the sale lands on Paid, like any
+     * credit key). A plain edit never records a sale.
+     *
+     * Mark-as-paid records the sale on the PAYMENT day (same as the
+     * Family Panel rule) via [OutlineRepository.markKeyPaidAndRecordSale].
+     */
     fun saveKeyEdit(
         serverId: String,
         row: KeyRow,
@@ -327,32 +449,122 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         priceKs: Long?,
         isCredit: Boolean,
         markPaid: Boolean,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        renewalPreset: KeyPreset? = null,
     ) {
         viewModelScope.launch {
             var ok = true
             if (name != row.name && !repo.renameKey(serverId, row.keyId, name)) ok = false
-            val currentGb = row.dataLimitBytes?.let { it / 1_000_000_000L }
-            if (gb != currentGb && !repo.setDataLimit(serverId, row.keyId, gb)) ok = false
-            repo.updateKeyMeta(
-                serverId, row.keyId,
-                isCredit = isCredit,
-                priceKs = priceKs,
-                paidAtEpochMs = if (markPaid) System.currentTimeMillis() else row.paidAtEpochMs,
-                expiresAtEpochMs = expiresAtEpochMs,
-            )
-            if (!ok) _toast.emit(ToastMsg(R.string.error_generic))
+            // v1.0.7: the Don't-count / TG / VIBER flags live on the key row.
+            updateKeyFlags(serverId, row.keyId, dontCount, isTelegram, isViber)
+            if (renewalPreset != null) {
+                // Fresh GB limit for the new term.
+                if (!repo.setDataLimit(serverId, row.keyId, renewalPreset.gb)) ok = false
+                val newExpiry = ExpiryInput.renewalExpiryEpochMs(
+                    row.expiresAtEpochMs, renewalPreset.months, null,
+                    System.currentTimeMillis(),
+                )
+                repo.updateKeyMeta(
+                    serverId, row.keyId,
+                    isCredit = isCredit,
+                    priceKs = renewalPreset.priceKs,
+                    paidAtEpochMs = if (markPaid) System.currentTimeMillis() else row.paidAtEpochMs,
+                    expiresAtEpochMs = newExpiry,
+                )
+                // Unpaid credit renewal: no sale yet — it lands on Paid.
+                if (!(isCredit && !markPaid)) {
+                    repo.recordRenewal(
+                        serverId, row.keyId,
+                        termMonths = renewalPreset.months,
+                        priceKs = renewalPreset.priceKs,
+                    )
+                }
+            } else {
+                val currentGb = row.dataLimitBytes?.let { it / 1_000_000_000L }
+                if (gb != currentGb && !repo.setDataLimit(serverId, row.keyId, gb)) ok = false
+                repo.updateKeyMeta(
+                    serverId, row.keyId,
+                    isCredit = isCredit,
+                    priceKs = priceKs,
+                    paidAtEpochMs = row.paidAtEpochMs,
+                    expiresAtEpochMs = expiresAtEpochMs,
+                )
+                if (markPaid && row.paidAtEpochMs == null) {
+                    repo.markKeyPaidAndRecordSale(serverId, row.keyId)
+                }
+            }
+            loadSalesToday(serverId)
+            if (!ok) {
+                _toast.emit(ToastMsg(R.string.error_generic))
+            } else if (renewalPreset != null) {
+                _toast.emit(
+                    ToastMsg(
+                        R.string.key_renewed,
+                        listOf(SsLink.displayName(name, row.expiresAtEpochMs)),
+                    ),
+                )
+            }
         }
     }
 
-    /** Mark an unpaid credit key as paid — it counts as a sale from now on. */
+    /** Persist the v1.0.7 Don't-count / TG / VIBER flags on a key row. */
+    private suspend fun updateKeyFlags(
+        serverId: String,
+        keyId: String,
+        dontCount: Boolean,
+        isTelegram: Boolean,
+        isViber: Boolean,
+    ) {
+        val app = getApplication<Application>() as App
+        val key = app.db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
+        app.db.keyDao().upsert(
+            key.copy(dontCount = dontCount, isTelegram = isTelegram, isViber = isViber),
+        )
+    }
+
+    /**
+     * Mark an unpaid credit key as paid — it counts as a sale on the
+     * PAYMENT day from now on (v1.0.7, same as the Family Panel rule).
+     */
     fun markKeyPaid(serverId: String, keyId: String) {
-        viewModelScope.launch { repo.markKeyPaid(serverId, keyId) }
+        viewModelScope.launch {
+            repo.markKeyPaidAndRecordSale(serverId, keyId)
+            loadSalesToday(serverId)
+        }
     }
 
     fun deleteKey(serverId: String, keyId: String) {
         viewModelScope.launch {
             if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
             else _toast.emit(ToastMsg(R.string.error_delete))
+        }
+    }
+
+    /** v1.0.7: delete ONLY the expired keys of one server. Returns the count. */
+    fun deleteExpiredKeys(serverId: String) {
+        viewModelScope.launch {
+            val app = getApplication<Application>() as App
+            val now = System.currentTimeMillis()
+            val expired = app.db.keyDao().getForServer(serverId)
+                .filter { it.expiresAtEpochMs != null && it.expiresAtEpochMs < now }
+            var deleted = 0
+            for (key in expired) {
+                if (repo.deleteKey(serverId, key.keyId)) deleted++
+            }
+            refreshServer(serverId)
+            if (deleted > 0) _toast.emit(ToastMsg(R.string.expired_deleted, listOf(deleted)))
+            else _toast.emit(ToastMsg(R.string.no_expired_keys))
+        }
+    }
+
+    /** v1.0.7: pin / unpin a server (pinned servers stay at the top). */
+    fun togglePin(serverId: String) {
+        viewModelScope.launch {
+            val app = getApplication<Application>() as App
+            val entity = app.db.serverDao().getById(serverId) ?: return@launch
+            app.db.serverDao().upsert(entity.copy(pinned = !entity.pinned))
         }
     }
 
@@ -463,6 +675,97 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: Exception) {
                 _toast.emit(ToastMsg(R.string.backup_import_failed))
+            }
+        }
+    }
+
+    /** v1.0.7: export ONE server's backup (per-server file, v2 JSON). */
+    fun exportSingleServer(uri: Uri, serverId: String) {
+        viewModelScope.launch {
+            try {
+                val json = repo.exportSingleServerBackup(serverId)
+                if (json == null) {
+                    _toast.emit(ToastMsg(R.string.backup_import_failed))
+                    return@launch
+                }
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+                _toast.emit(ToastMsg(R.string.backup_exported))
+            } catch (e: Exception) {
+                _toast.emit(ToastMsg(R.string.backup_import_failed))
+            }
+        }
+    }
+
+    /** v1.0.7: import a one-server backup file INTO the chosen server. */
+    fun importSingleServer(uri: Uri, serverId: String) {
+        viewModelScope.launch {
+            try {
+                val text = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    input.readBytes().toString(Charsets.UTF_8)
+                } ?: run {
+                    _toast.emit(ToastMsg(R.string.backup_import_failed))
+                    return@launch
+                }
+                val report = repo.importSingleServerBackup(text, serverId)
+                if (report == null) {
+                    _toast.emit(ToastMsg(R.string.backup_import_failed))
+                    return@launch
+                }
+                _toast.emit(
+                    ToastMsg(
+                        R.string.backup_restored,
+                        listOf(report.keysCreated, report.keysUpdated, report.keysSkipped),
+                    ),
+                )
+                if (report.failedServers > 0 || report.failedKeys > 0) {
+                    _toast.emit(
+                        ToastMsg(
+                            R.string.backup_restore_failed,
+                            listOf(report.failedServers + report.failedKeys),
+                        ),
+                    )
+                }
+                refreshServer(serverId)
+            } catch (e: Exception) {
+                _toast.emit(ToastMsg(R.string.backup_import_failed))
+            }
+        }
+    }
+
+    /**
+     * v1.0.7: 'Backup now' — send every server's backup file to Telegram
+     * immediately, using the same per-server export + send core as the
+     * daily worker. The bot token / chat IDs come from the user's own
+     * Settings entries — never hardcoded, never prefilled.
+     */
+    fun backupNow() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val settings: AutoBackupSettings = try {
+                loadAutoBackupSettings(app)
+            } catch (e: Exception) {
+                _toast.emit(ToastMsg(R.string.auto_backup_failed))
+                return@launch
+            }
+            if (settings.botToken.isBlank() || settings.targetChats().isEmpty()) {
+                _toast.emit(ToastMsg(R.string.auto_backup_no_config))
+                return@launch
+            }
+            val sentServers = withContext(Dispatchers.IO) {
+                var sent = 0
+                for (server in repo.getAllServers()) {
+                    val json = repo.exportSingleServerBackup(server.id) ?: continue
+                    val outcome = sendServerBackup(server.displayName, json, settings)
+                    if (outcome.sentToChats > 0) sent++
+                }
+                sent
+            }
+            if (sentServers > 0) {
+                _toast.emit(ToastMsg(R.string.auto_backup_sent, listOf(sentServers)))
+            } else {
+                _toast.emit(ToastMsg(R.string.auto_backup_failed))
             }
         }
     }

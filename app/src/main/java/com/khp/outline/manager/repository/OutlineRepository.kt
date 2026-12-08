@@ -6,12 +6,20 @@ import com.khp.outline.manager.api.TrustMode
 import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
+import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.AutoName
+import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.RestorePlan
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageFormat
+import com.khp.outline.manager.domain.closedDays
+import com.khp.outline.manager.domain.dayEndMs
+import com.khp.outline.manager.domain.dayStartMs
+import com.khp.outline.manager.domain.deriveTerm
+import com.khp.outline.manager.domain.salesForDay
+import com.khp.outline.manager.domain.salesToday
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -74,6 +82,9 @@ class OutlineRepository(
     suspend fun getServerEntity(serverId: String): ServerEntity? = db.serverDao().getById(serverId)
 
     suspend fun getAllKeys(): List<KeyEntity> = db.keyDao().getAll()
+
+    /** v1.0.7: all servers (the auto-backup worker iterates them). */
+    suspend fun getAllServers(): List<ServerEntity> = db.serverDao().getAll()
 
     fun trustModeFor(entity: ServerEntity): TrustMode = when {
         !entity.certSha256.isNullOrBlank() -> TrustMode.PinSha256(entity.certSha256)
@@ -241,6 +252,14 @@ class OutlineRepository(
                     isCredit = prev?.isCredit ?: false,
                     priceKs = prev?.priceKs,
                     paidAtEpochMs = prev?.paidAtEpochMs,
+                    // v1.0.7: creation time, sale flags and move origin survive
+                    // refresh — a refresh rebuilds the row from the server,
+                    // which knows none of these. Losing createdAtEpochMs
+                    // would silently drop the key from every day's sales.
+                    createdAtEpochMs = prev?.createdAtEpochMs,
+                    dontCount = prev?.dontCount ?: false,
+                    isTelegram = prev?.isTelegram ?: false,
+                    isViber = prev?.isViber ?: false,
                     updatedAt = now,
                 )
             }
@@ -271,6 +290,14 @@ class OutlineRepository(
      *
      * v1.0.4: [customName] is the name the user typed in Add key; blank
      * falls back to the auto name ("Key N").
+     *
+     * v1.0.7: sets [KeyEntity.createdAtEpochMs] (creation time, never
+     * changed by edits) and stores the Don't-count / TG / VIBER flags.
+     * A SALE is recorded automatically when the key is a paid, counted
+     * sale — price set, not dontCount, not credit. Credit keys record
+     * their sale later, on Paid ([markKeyPaidAndRecordSale]); free keys
+     * (no price) record nothing. A renewal must NOT use this path — it
+     * edits the key in place and records via [recordRenewal] instead.
      */
     suspend fun createKey(
         serverId: String,
@@ -279,6 +306,10 @@ class OutlineRepository(
         isCredit: Boolean = false,
         priceKs: Long? = null,
         customName: String? = null,
+        termMonths: Int? = null,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
         val entity = db.serverDao().getById(serverId) ?: return@withContext null
         val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext null
@@ -293,6 +324,7 @@ class OutlineRepository(
                 }
             }
             refreshServer(serverId)
+            val now = System.currentTimeMillis()
             val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == created.id }
             if (key != null) {
                 db.keyDao().upsert(
@@ -301,8 +333,21 @@ class OutlineRepository(
                         isCredit = isCredit,
                         priceKs = priceKs,
                         paidAtEpochMs = null,
+                        createdAtEpochMs = now,
+                        dontCount = dontCount,
+                        isTelegram = isTelegram,
+                        isViber = isViber,
                     ),
                 )
+                if (priceKs != null && !dontCount && !isCredit) {
+                    recordSaleForKey(
+                        serverId = serverId,
+                        keyId = created.id,
+                        termMonths = termMonths,
+                        priceKs = priceKs,
+                        saleTimeMs = now,
+                    )
+                }
             }
             created.id
         } catch (e: Exception) {
@@ -315,6 +360,151 @@ class OutlineRepository(
         val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
         db.keyDao().upsert(key.copy(paidAtEpochMs = System.currentTimeMillis()))
     }
+
+    // ---------- v1.0.7: sales recording ----------
+
+    /**
+     * Record a sale for a key. Returns the inserted sale id, or null when
+     * no sale is recorded: the key is missing, or it is flagged dontCount
+     * (never a sale, no matter what — overrides renewal-as-sale too).
+     *
+     * The term is [termMonths] / [termDays] when given; otherwise it is
+     * derived from the key (preset price match first, then GB-limit match,
+     * else days = expiry minus creation date — see [deriveTerm]).
+     * [presets] is the user's preset list (price/GB matching needs it);
+     * pass it when the sale is a preset sale, or pass [termMonths]
+     * directly. [priceKs] defaults to the key's stored price.
+     */
+    suspend fun recordSaleForKey(
+        serverId: String,
+        keyId: String,
+        termMonths: Int? = null,
+        termDays: Int? = null,
+        priceKs: Long? = null,
+        isCredit: Boolean? = null,
+        paidAtEpochMs: Long? = null,
+        presets: List<KeyPreset> = emptyList(),
+        saleTimeMs: Long = System.currentTimeMillis(),
+    ): Long? {
+        val server = db.serverDao().getById(serverId) ?: return null
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return null
+        if (key.dontCount) return null
+        val term = if (termMonths != null || termDays != null) {
+            termMonths to termDays
+        } else {
+            val derived = deriveTerm(
+                priceKs = priceKs ?: key.priceKs,
+                dataLimitBytes = key.dataLimitBytes,
+                expiresAtEpochMs = key.expiresAtEpochMs,
+                createdAtEpochMs = key.createdAtEpochMs,
+                presets = presets,
+            )
+            derived.months to derived.days
+        }
+        val sale = SaleRecord(
+            serverId = serverId,
+            serverName = server.displayName.ifBlank { server.serverName },
+            keyId = keyId,
+            keyName = key.name,
+            createdAtEpochMs = saleTimeMs,
+            termMonths = term.first,
+            termDays = term.second,
+            priceKs = priceKs ?: key.priceKs,
+            isCredit = isCredit ?: key.isCredit,
+            paidAtEpochMs = paidAtEpochMs ?: key.paidAtEpochMs,
+            dontCount = key.dontCount,
+        )
+        return db.saleDao().insert(sale)
+    }
+
+    /**
+     * Record a RENEWAL as a sale. The key is extended in place (same
+     * name/password/link — the UI wave does the Edit + limit reset first);
+     * only the sale record is new, landing on the renewal day with the
+     * renewal term/price. GB limit is FRESH on renewal — never added to
+     * the remaining GB (user decision); the UI wave sets the fresh limit
+     * via [setDataLimit] before calling this. Returns the sale id, or
+     * null when the key is dontCount / moved / missing.
+     */
+    suspend fun recordRenewal(
+        serverId: String,
+        keyId: String,
+        termMonths: Int? = null,
+        termDays: Int? = null,
+        priceKs: Long? = null,
+        presets: List<KeyPreset> = emptyList(),
+        saleTimeMs: Long = System.currentTimeMillis(),
+    ): Long? = recordSaleForKey(
+        serverId = serverId,
+        keyId = keyId,
+        termMonths = termMonths,
+        termDays = termDays,
+        priceKs = priceKs,
+        isCredit = false,
+        paidAtEpochMs = null,
+        presets = presets,
+        saleTimeMs = saleTimeMs,
+    )
+
+    /**
+     * Mark an unpaid credit key as paid AND record its sale on the PAYMENT
+     * day (same as the Family Panel rule). Returns the sale id, or null
+     * when the key is missing / already paid / dontCount. Prefer this over
+     * calling [markKeyPaid] + [recordSaleForKey] separately — the two
+     * writes belong together.
+     */
+    suspend fun markKeyPaidAndRecordSale(serverId: String, keyId: String): Long? {
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return null
+        if (key.paidAtEpochMs != null) return null
+        val paidAt = System.currentTimeMillis()
+        db.keyDao().upsert(key.copy(paidAtEpochMs = paidAt))
+        return recordSaleForKey(
+            serverId = serverId,
+            keyId = keyId,
+            isCredit = true,
+            paidAtEpochMs = paidAt,
+            saleTimeMs = paidAt,
+        )
+    }
+
+    // ---------- v1.0.7: sales reads ----------
+    // The UI wave reads sales through these (never raw SaleDao queries),
+    // so the read path stays in one place.
+
+    /** One day's sales for one server, creation order. */
+    suspend fun getSalesForDay(serverId: String, dayStartMs: Long, dayEndMs: Long): List<SaleRecord> =
+        db.saleDao().getForDay(serverId, dayStartMs, dayEndMs)
+
+    /** Today's sales for one server (the today-only summary). */
+    suspend fun getSalesToday(
+        serverId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<SaleRecord> =
+        db.saleDao().getForDay(serverId, dayStartMs(nowMs), dayEndMs(nowMs))
+
+    /**
+     * Past days with sales for one server, newest first — the Daily Sales
+     * history. Today is never in it (it lives in the today-only summary
+     * until it closes).
+     */
+    suspend fun getSaleDays(
+        serverId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Long> {
+        val all = db.saleDao().getAll().filter { it.serverId == serverId }
+        return closedDays(all, nowMs)
+    }
+
+    /** All sales (every server). */
+    suspend fun getAllSales(): List<SaleRecord> = db.saleDao().getAll()
+
+    /** All sales for one day across servers (Daily Sales day detail). */
+    suspend fun getSalesForDayAllServers(dayStartMs: Long): List<SaleRecord> =
+        salesForDay(db.saleDao().getAll(), dayStartMs)
+
+    /** Today's sales across all servers. */
+    suspend fun getSalesTodayAllServers(nowMs: Long = System.currentTimeMillis()): List<SaleRecord> =
+        salesToday(db.saleDao().getAll(), nowMs)
 
     /** Store the Edit dialog's local fields (expiry/credit/price/paid) for a key. */
     suspend fun updateKeyMeta(
@@ -435,35 +625,82 @@ class OutlineRepository(
             val out = mutableListOf<BackupCodec.FullBackupServer>()
             var skipped = 0
             for (server in db.serverDao().getAll()) {
-                val apiUrl = secureStore.getApiUrl(server.id) ?: continue
-                runCatching { refreshServer(server.id) }
-                val keys = mutableListOf<BackupCodec.FullBackupKey>()
-                for (key in db.keyDao().getForServer(server.id)) {
-                    val password = SsLink.parse(key.accessUrl)?.password
-                    if (password.isNullOrBlank()) {
-                        skipped++
-                        continue
-                    }
-                    keys += BackupCodec.FullBackupKey(
-                        name = key.name,
-                        password = password,
-                        dataLimitBytes = key.dataLimitBytes,
-                        expiresAtEpochMs = key.expiresAtEpochMs,
-                        isCredit = key.isCredit,
-                        priceKs = key.priceKs,
-                        paidAtEpochMs = key.paidAtEpochMs,
-                    )
-                }
-                out += BackupCodec.FullBackupServer(
-                    name = server.displayName,
-                    apiUrl = apiUrl,
-                    trustSelfSigned = server.trustSelfSigned,
-                    certSha256 = server.certSha256,
-                    shareDomain = server.shareDomain,
-                    keys = keys,
-                )
+                val (built, skippedHere) = buildServerBackup(server)
+                if (built != null) out += built
+                skipped += skippedHere
             }
             out to skipped
+        }
+
+    /**
+     * Build one server's backup payload (v2): the server + its keys with
+     * passwords, limits and local meta. Returns (server, skippedKeys), or
+     * (null, 0) when the server has no stored API URL. Shared by
+     * [buildFullBackup] and [exportSingleServerBackup] so the two paths
+     * can never drift apart.
+     */
+    private suspend fun buildServerBackup(
+        server: ServerEntity,
+    ): Pair<BackupCodec.FullBackupServer?, Int> {
+        val apiUrl = secureStore.getApiUrl(server.id) ?: return null to 0
+        runCatching { refreshServer(server.id) }
+        val keys = mutableListOf<BackupCodec.FullBackupKey>()
+        var skipped = 0
+        for (key in db.keyDao().getForServer(server.id)) {
+            val password = SsLink.parse(key.accessUrl)?.password
+            if (password.isNullOrBlank()) {
+                skipped++
+                continue
+            }
+            keys += BackupCodec.FullBackupKey(
+                name = key.name,
+                password = password,
+                dataLimitBytes = key.dataLimitBytes,
+                expiresAtEpochMs = key.expiresAtEpochMs,
+                isCredit = key.isCredit,
+                priceKs = key.priceKs,
+                paidAtEpochMs = key.paidAtEpochMs,
+            )
+        }
+        return BackupCodec.FullBackupServer(
+            name = server.displayName,
+            apiUrl = apiUrl,
+            trustSelfSigned = server.trustSelfSigned,
+            certSha256 = server.certSha256,
+            shareDomain = server.shareDomain,
+            keys = keys,
+        ) to skipped
+    }
+
+    /**
+     * v1.0.7: export ONE server's backup as a v2 JSON string (one-server
+     * file — same format as the full export, one-element server list).
+     * Used by the daily auto-backup worker AND the manual per-server
+     * Export. Returns null when the server is unknown / has no API URL.
+     * Keys whose password cannot be parsed are skipped, like the full
+     * export.
+     */
+    suspend fun exportSingleServerBackup(serverId: String): String? =
+        withContext(Dispatchers.IO) {
+            val server = db.serverDao().getById(serverId) ?: return@withContext null
+            val (built, _) = buildServerBackup(server)
+            built?.let { BackupCodec.exportSingleServer(it) }
+        }
+
+    /**
+     * v1.0.7: import a one-server backup file INTO a chosen server
+     * ("Import to this server"). The file must be a v2 file with exactly
+     * one server; anything else returns null. The restore is forced into
+     * [targetServerId] (the file's own apiUrl is ignored for matching) so
+     * the keys land on the server the user picked — e.g. after a server
+     * reinstall changed its URL.
+     * Returns the [RestoreReport], or null for an invalid file.
+     */
+    suspend fun importSingleServerBackup(json: String, targetServerId: String): RestoreReport? =
+        withContext(Dispatchers.IO) {
+            val file = BackupCodec.import(json) as? BackupCodec.BackupFile.V2 ?: return@withContext null
+            if (file.servers.size != 1) return@withContext null
+            restoreFullBackup(file.servers, targetServerId = targetServerId)
         }
 
     /** Find a server already in the app by its Management API URL, if any. */
@@ -491,13 +728,21 @@ class OutlineRepository(
      * exist under the same password, and sync local meta (expiry/credit/price)
      * in all cases.
      *
+     * v1.0.7: [targetServerId] forces a one-server restore into that server
+     * (used by [importSingleServerBackup] — "Import to this server"); the
+     * file's apiUrl is then ignored for matching, and its shareDomain is
+     * applied to the target. Null = the original by-apiUrl behaviour.
+     *
      * Safety: after the first create on a server, the returned accessUrl's
      * password is verified against the requested one. If the server ignored
      * the password, the just-created key is deleted and the rest of that
      * server's keys are counted failed (creating them with new passwords
      * would silently break the old links).
      */
-    suspend fun restoreFullBackup(servers: List<BackupCodec.FullBackupServer>): RestoreReport =
+    suspend fun restoreFullBackup(
+        servers: List<BackupCodec.FullBackupServer>,
+        targetServerId: String? = null,
+    ): RestoreReport =
         withContext(Dispatchers.IO) {
             var serversRestored = 0
             var keysCreated = 0
@@ -506,27 +751,39 @@ class OutlineRepository(
             var failedServers = 0
             var failedKeys = 0
             for (s in servers) {
-                val serverId = findServerIdByApiUrl(s.apiUrl) ?: run {
-                    val result = addServer(
-                        rawInput = if (s.certSha256 != null) {
-                            JSONObject().put("apiUrl", s.apiUrl).put("certSha256", s.certSha256).toString()
-                        } else {
-                            s.apiUrl
-                        },
-                        trustSelfSigned = s.trustSelfSigned,
-                    )
-                    when (result) {
-                        is AddServerResult.Added -> {
-                            if (s.shareDomain != null) {
-                                updateServerSettings(result.serverId, shareDomain = s.shareDomain)
-                            }
-                            result.serverId
+                val serverId = if (targetServerId != null) {
+                    if (db.serverDao().getById(targetServerId) == null) {
+                        failedServers++
+                        null
+                    } else {
+                        if (s.shareDomain != null) {
+                            updateServerSettings(targetServerId, shareDomain = s.shareDomain)
                         }
-                        is AddServerResult.Failed -> {
-                            failedServers++
-                            null
-                        }
+                        targetServerId
                     }
+                } else {
+                    findServerIdByApiUrl(s.apiUrl) ?: run {
+                        val result = addServer(
+                            rawInput = if (s.certSha256 != null) {
+                                JSONObject().put("apiUrl", s.apiUrl).put("certSha256", s.certSha256).toString()
+                            } else {
+                                s.apiUrl
+                            },
+                            trustSelfSigned = s.trustSelfSigned,
+                        )
+                        when (result) {
+                            is AddServerResult.Added -> {
+                                if (s.shareDomain != null) {
+                                    updateServerSettings(result.serverId, shareDomain = s.shareDomain)
+                                }
+                                result.serverId
+                            }
+                            is AddServerResult.Failed -> {
+                                failedServers++
+                                null
+                            }
+                        }
+                    } ?: continue
                 } ?: continue
                 val entity = db.serverDao().getById(serverId) ?: continue
                 val apiUrl = secureStore.getApiUrl(serverId) ?: continue

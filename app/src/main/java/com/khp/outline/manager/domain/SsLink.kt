@@ -3,6 +3,7 @@ package com.khp.outline.manager.domain
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64 as JavaBase64
+import java.util.Calendar
 
 /**
  * Shadowsocks `ss://` link parsing, building and host rewriting.
@@ -92,6 +93,49 @@ object SsLink {
         val parsed = parse(accessUrl) ?: return accessUrl
         if (parsed.host.equals(d, ignoreCase = true)) return accessUrl
         return build(parsed.method, parsed.password, d, parsed.port, parsed.query, parsed.tag)
+    }
+
+    /**
+     * v1.0.7: the share link with the `#Name_Exp_D_M_YYYY` tag, e.g.
+     * `.../?outline=1#KoHein_Exp_9_1_2027`. Day/month are NEVER zero-padded.
+     * The stored accessUrl stays verbatim — the tag is computed at
+     * display/copy time from [name] + [expiresAtEpochMs]; no expiry means a
+     * plain `#Name` tag. Reuses [build] so the encoding matches; an
+     * unparsable link is returned untouched.
+     */
+    fun taggedShareUrl(accessUrl: String, name: String, expiresAtEpochMs: Long?): String {
+        val parsed = parse(accessUrl) ?: return accessUrl
+        return build(
+            parsed.method,
+            parsed.password,
+            parsed.host,
+            parsed.port,
+            parsed.query,
+            displayName(name, expiresAtEpochMs),
+        )
+    }
+
+    /**
+     * v1.0.7: key-list display name — `Name_Exp_D_M_YYYY` (same text as the
+     * share-link tag, without '#'). No expiry -> the plain name.
+     *
+     * The stored expiry is night 12:00 of the last valid day (midnight
+     * ENDING that day), so a 00:00 epoch shows the PREVIOUS day: an expiry
+     * of 10 Jan 00:00 displays as `9_1_2027`. A non-midnight epoch (keys
+     * made before v1.0.7, issue-time rule) shows its own date.
+     */
+    fun displayName(name: String, expiresAtEpochMs: Long?): String {
+        if (expiresAtEpochMs == null) return name
+        val cal = Calendar.getInstance().apply { timeInMillis = expiresAtEpochMs }
+        val isMidnight = cal.get(Calendar.HOUR_OF_DAY) == 0 &&
+            cal.get(Calendar.MINUTE) == 0 &&
+            cal.get(Calendar.SECOND) == 0 &&
+            cal.get(Calendar.MILLISECOND) == 0
+        if (isMidnight) cal.add(Calendar.DAY_OF_MONTH, -1)
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        val month = cal.get(Calendar.MONTH) + 1
+        val year = cal.get(Calendar.YEAR)
+        return "${name}_Exp_${day}_${month}_$year"
     }
 
     /**

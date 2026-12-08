@@ -1,5 +1,6 @@
 package com.khp.outline.manager
 
+import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.SsLink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -110,5 +111,77 @@ class SsLinkTest {
         val other = SsLink.build("chacha20-ietf-poly1305", "different", "outline-server.example.com", 8388)
         assertFalse(SsLink.matchesLink(withTag, other))
         assertFalse(SsLink.matchesLink("not a link", withTag))
+    }
+
+    // ---------- v1.0.7: #Name_Exp_D_M_YYYY tag ----------
+
+    /** 9 Jan 2027 night 12:00 = 10 Jan 2027 00:00 (the stored expiry). */
+    private val expiryNight12Jan9 = ExpiryInput.night12(ExpiryInput.parseDateDdMmYyyy("09/01/2027")!!)
+
+    @Test
+    fun taggedShareUrlAddsExpTag() {
+        val tagged = SsLink.taggedShareUrl(sip002, "KoHein", expiryNight12Jan9)
+        assertEquals("$sip002#KoHein_Exp_9_1_2027", tagged)
+        val p = SsLink.parse(tagged)!!
+        assertEquals("KoHein_Exp_9_1_2027", p.tag)
+        // Method, password, host, port, query unchanged.
+        assertEquals("example", p.password)
+        assertEquals("outline-server.example.com", p.host)
+        assertEquals(8388, p.port)
+        assertEquals("/?outline=1", p.query)
+    }
+
+    @Test
+    fun taggedShareUrlNeverZeroPadsDayOrMonth() {
+        // 5 Feb 2027 night 12:00 -> '5_2_2027', never '05_02_2027'.
+        val expiry = ExpiryInput.night12(ExpiryInput.parseDateDdMmYyyy("05/02/2027")!!)
+        assertEquals("$sip002#KoHein_Exp_5_2_2027", SsLink.taggedShareUrl(sip002, "KoHein", expiry))
+    }
+
+    @Test
+    fun taggedShareUrlWithoutExpiryIsPlainName() {
+        assertEquals("$sip002#KoHein", SsLink.taggedShareUrl(sip002, "KoHein", null))
+    }
+
+    @Test
+    fun taggedShareUrlReplacesExistingTag() {
+        assertEquals(
+            "$sip002#KoHein_Exp_9_1_2027",
+            SsLink.taggedShareUrl(withTag, "KoHein", expiryNight12Jan9),
+        )
+    }
+
+    @Test
+    fun taggedShareUrlLeavesStoredUrlUntouched() {
+        val original = sip002
+        SsLink.taggedShareUrl(original, "KoHein", expiryNight12Jan9)
+        assertEquals(sip002, original)
+    }
+
+    @Test
+    fun taggedShareUrlUnparsableReturnsOriginal() {
+        assertEquals("ss://garbage", SsLink.taggedShareUrl("ss://garbage", "KoHein", expiryNight12Jan9))
+    }
+
+    @Test
+    fun displayNameShowsExpTag() {
+        assertEquals("KoHein_Exp_9_1_2027", SsLink.displayName("KoHein", expiryNight12Jan9))
+        assertEquals("Aung_Exp_9_1_2027", SsLink.displayName("Aung", expiryNight12Jan9))
+    }
+
+    @Test
+    fun displayNameWithoutExpiryIsPlainName() {
+        assertEquals("KoHein", SsLink.displayName("KoHein", null))
+    }
+
+    @Test
+    fun displayNameNonMidnightExpiryShowsItsOwnDate() {
+        // Pre-v1.0.7 issue-time expiry (9 Jan 14:26) shows 9_1_2027 as-is.
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = ExpiryInput.parseDateDdMmYyyy("09/01/2027")!!
+            set(java.util.Calendar.HOUR_OF_DAY, 14)
+            set(java.util.Calendar.MINUTE, 26)
+        }
+        assertEquals("KoHein_Exp_9_1_2027", SsLink.displayName("KoHein", cal.timeInMillis))
     }
 }

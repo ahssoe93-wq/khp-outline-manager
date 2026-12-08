@@ -7,6 +7,7 @@ import androidx.room.Room
 import com.khp.outline.manager.api.OutlineApi
 import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.MIGRATION_1_2
+import com.khp.outline.manager.data.MIGRATION_2_3
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.repository.OutlineRepository
 
@@ -17,7 +18,7 @@ class App : Application() {
 
     val db: AppDatabase by lazy {
         Room.databaseBuilder(this, AppDatabase::class.java, "khp-outline-manager.db")
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
     }

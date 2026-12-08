@@ -76,4 +76,93 @@ class BackupCodecTest {
         assertNull(BackupCodec.import("{}"))
         assertNull(BackupCodec.import("""{"version":99,"servers":[]}"""))
     }
+
+    // ---------- v1.0.7: per-server export ----------
+
+    @Test
+    fun exportSingleServerHasExactlyOneServer() {
+        val json = BackupCodec.exportSingleServer(v2Server())
+        val parsed = BackupCodec.import(json)
+        assertTrue(parsed is BackupCodec.BackupFile.V2)
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertEquals(1, v2.servers.size)
+        assertEquals(listOf(v2Server()), v2.servers)
+    }
+
+    @Test
+    fun exportSingleServerKeepsAllMetaFields() {
+        // expiresAtEpochMs / isCredit / priceKs / paidAtEpochMs survive the
+        // one-server round-trip — the auto-backup file must restore them.
+        val server = BackupCodec.FullBackupServer(
+            name = "SG-FREE",
+            apiUrl = "https://1.2.3.4:8443/S",
+            trustSelfSigned = true,
+            certSha256 = null,
+            shareDomain = null,
+            keys = listOf(
+                BackupCodec.FullBackupKey(
+                    name = "Alice",
+                    password = "pw-1",
+                    dataLimitBytes = 400_000_000_000L,
+                    expiresAtEpochMs = 1_800_000_000_000L,
+                    isCredit = true,
+                    priceKs = 4_000L,
+                    paidAtEpochMs = 1_799_000_000_000L,
+                ),
+            ),
+        )
+        val parsed = BackupCodec.import(BackupCodec.exportSingleServer(server))
+        val key = (parsed as BackupCodec.BackupFile.V2).servers[0].keys[0]
+        assertEquals(1_800_000_000_000L, key.expiresAtEpochMs)
+        assertTrue(key.isCredit)
+        assertEquals(4_000L, key.priceKs)
+        assertEquals(1_799_000_000_000L, key.paidAtEpochMs)
+    }
+
+    @Test
+    fun exportSingleServerEmptyServerEdgeCase() {
+        val server = BackupCodec.FullBackupServer(
+            name = "Empty",
+            apiUrl = "https://1.2.3.4:8443/E",
+            trustSelfSigned = true,
+            certSha256 = null,
+            shareDomain = null,
+            keys = emptyList(),
+        )
+        val parsed = BackupCodec.import(BackupCodec.exportSingleServer(server))
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertEquals(1, v2.servers.size)
+        assertTrue(v2.servers[0].keys.isEmpty())
+    }
+
+    @Test
+    fun backupFileNameFormat() {
+        // 9 Dec 2026 21:00 -> outline_SG-FREE_2026-12-09_21-00.json
+        val ts = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.YEAR, 2026)
+            set(java.util.Calendar.MONTH, java.util.Calendar.DECEMBER)
+            set(java.util.Calendar.DAY_OF_MONTH, 9)
+            set(java.util.Calendar.HOUR_OF_DAY, 21)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertEquals("outline_SG-FREE_2026-12-09_21-00.json", BackupCodec.backupFileName("SG-FREE", ts))
+    }
+
+    @Test
+    fun backupFileNameSanitisesUnsafeChars() {
+        val ts = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.YEAR, 2026)
+            set(java.util.Calendar.MONTH, java.util.Calendar.DECEMBER)
+            set(java.util.Calendar.DAY_OF_MONTH, 9)
+            set(java.util.Calendar.HOUR_OF_DAY, 21)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val name = BackupCodec.backupFileName("My Server / JP", ts)
+        assertEquals("outline_My_Server_JP_2026-12-09_21-00.json", name)
+        assertEquals("outline_server_2026-12-09_21-00.json", BackupCodec.backupFileName("  ", ts))
+    }
 }
