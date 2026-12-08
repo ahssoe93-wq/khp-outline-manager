@@ -24,7 +24,38 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class SortMode { Newest, Traffic, Name }
+enum class SortMode { Newest, Traffic, Name, Expiry }
+
+/** Pure sort (v1.0.4, unit-tested): Expiry puts soonest-expiring first, keys without expiry last. */
+fun sortKeyRows(rows: List<KeyRow>, mode: SortMode): List<KeyRow> = when (mode) {
+    SortMode.Newest -> rows.sortedWith(
+        compareByDescending<KeyRow> { it.keyId.toLongOrNull() ?: Long.MIN_VALUE }
+            .thenBy { it.displayName.lowercase() },
+    )
+    SortMode.Traffic -> rows.sortedWith(
+        compareByDescending<KeyRow> { it.trafficBytes ?: -1L }
+            .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
+    )
+    SortMode.Name -> rows.sortedWith(
+        compareBy<KeyRow> { it.displayName.lowercase() }
+            .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
+    )
+    SortMode.Expiry -> rows.sortedWith(
+        compareBy<KeyRow> { it.expiresAtEpochMs ?: Long.MAX_VALUE }
+            .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
+    )
+}
+
+/** Pure hide-expired filter (v1.0.4, unit-tested). */
+fun filterExpiredRows(rows: List<KeyRow>, hideExpired: Boolean): List<KeyRow> =
+    if (hideExpired) rows.filter { !it.isExpired } else rows
+
+private data class KeysState(
+    val keys: List<KeyEntity>,
+    val sort: SortMode,
+    val query: String,
+    val hideExpired: Boolean,
+)
 
 data class ToastMsg(val resId: Int, val args: List<Any> = emptyList())
 
@@ -47,6 +78,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sortMode = MutableStateFlow(SortMode.Newest)
     val sortMode: StateFlow<SortMode> = _sortMode.asStateFlow()
+
+    /** v1.0.4: hide expired keys from the list (default off). */
+    private val _hideExpired = MutableStateFlow(App.isHideExpired(getApplication()))
+    val hideExpired: StateFlow<Boolean> = _hideExpired.asStateFlow()
+
+    fun setHideExpired(hide: Boolean) {
+        _hideExpired.value = hide
+        App.setHideExpired(getApplication(), hide)
+    }
 
     /** v1.0.3: whether the last refresh of the selected server reached it. */
     private val _serverReachable = MutableStateFlow<Boolean?>(null)
@@ -94,36 +134,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         repo.observeKeys(serverId),
                         _sortMode,
                         _searchQuery,
-                    ) { keys, sort, query -> Triple(keys, sort, query) }.collect { (keys, sort, query) ->
-                        val entity = repo.getServerEntity(serverId) ?: return@collect
-                        var rows = keys.map { repo.toKeyRow(entity, it) }
-                        if (query.isNotBlank()) {
-                            val q = query.trim()
-                            rows = rows.filter { row ->
-                                if (q.startsWith("ss://")) {
-                                    com.khp.outline.manager.domain.SsLink.matchesLink(q, row.accessUrl)
-                                } else {
-                                    row.displayName.contains(q, ignoreCase = true) ||
-                                        row.keyId.equals(q, ignoreCase = true)
+                        _hideExpired,
+                    ) { keys, sort, query, hide -> KeysState(keys, sort, query, hide) }
+                        .collect { state ->
+                            val entity = repo.getServerEntity(serverId) ?: return@collect
+                            var rows = state.keys.map { repo.toKeyRow(entity, it) }
+                            if (state.query.isNotBlank()) {
+                                val q = state.query.trim()
+                                rows = rows.filter { row ->
+                                    if (q.startsWith("ss://")) {
+                                        com.khp.outline.manager.domain.SsLink.matchesLink(q, row.accessUrl)
+                                    } else {
+                                        row.displayName.contains(q, ignoreCase = true) ||
+                                            row.keyId.equals(q, ignoreCase = true)
+                                    }
                                 }
                             }
+                            rows = filterExpiredRows(rows, state.hideExpired)
+                            rows = sortKeyRows(rows, state.sort)
+                            _keysForSelected.value = rows
                         }
-                        rows = when (sort) {
-                            SortMode.Newest -> rows.sortedWith(
-                                compareByDescending<KeyRow> { it.keyId.toLongOrNull() ?: Long.MIN_VALUE }
-                                    .thenBy { it.displayName.lowercase() },
-                            )
-                            SortMode.Traffic -> rows.sortedWith(
-                                compareByDescending<KeyRow> { it.trafficBytes ?: -1L }
-                                    .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
-                            )
-                            SortMode.Name -> rows.sortedWith(
-                                compareBy<KeyRow> { it.displayName.lowercase() }
-                                    .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
-                            )
-                        }
-                        _keysForSelected.value = rows
-                    }
                 }
             }
         }
@@ -204,18 +234,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Create a key (v1.0.3). Plain create when all options are null; preset
      * and custom creates pass gb / expiry / credit / price. One tap at a
      * time — avoids duplicate names.
+     *
+     * v1.0.4: [name] is the name typed in Add key; blank falls back to the
+     * auto name.
      */
     fun createKey(
         gb: Long? = null,
         expiresAtEpochMs: Long? = null,
         isCredit: Boolean = false,
         priceKs: Long? = null,
+        name: String? = null,
     ) {
         val serverId = _selectedServerId.value ?: return
         if (_isCreatingKey.value) return
         viewModelScope.launch {
             _isCreatingKey.value = true
-            val newId = repo.createKey(serverId, gb, expiresAtEpochMs, isCredit, priceKs)
+            val newId = repo.createKey(serverId, gb, expiresAtEpochMs, isCredit, priceKs, name)
             _isCreatingKey.value = false
             if (newId != null) {
                 _lastCreatedKeyId.value = newId
@@ -228,12 +262,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Tap a preset: the key is issued immediately with that preset. */
-    fun createKeyWithPreset(preset: KeyPreset, isCredit: Boolean = false) {
+    fun createKeyWithPreset(preset: KeyPreset, isCredit: Boolean = false, name: String? = null) {
         createKey(
             gb = preset.gb,
             expiresAtEpochMs = preset.expiryEpochMs(),
             isCredit = isCredit,
             priceKs = preset.priceKs,
+            name = name,
         )
     }
 
@@ -290,6 +325,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         viewModelScope.launch { repo.updateServerSettings(serverId, displayName, shareDomain, trustSelfSigned) }
     }
+
+    /** v1.0.4: rename + replace the Management API URL (server reinstalled). */
+    fun updateServerApiUrl(
+        serverId: String,
+        displayName: String,
+        rawInput: String,
+        trustSelfSigned: Boolean,
+        onDone: (Boolean, Int?, String?) -> Unit,
+    ) {
+        viewModelScope.launch {
+            when (val result = repo.updateServerApiUrl(serverId, rawInput, trustSelfSigned)) {
+                is AddServerResult.Added -> {
+                    repo.updateServerSettings(serverId, displayName = displayName)
+                    _toast.emit(ToastMsg(R.string.server_updated))
+                    onDone(true, null, null)
+                }
+                is AddServerResult.Failed -> onDone(false, errorRes(result.error), result.details)
+            }
+        }
+    }
+
+    /** v1.0.4: the stored Management API URL (Edit server dialog). */
+    suspend fun getServerApiUrl(serverId: String): String? = repo.getServerApiUrl(serverId)
 
     fun deleteServer(serverId: String) {
         viewModelScope.launch {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Launcher icon: the user's own design (lime key forming the letter K on dark
-  navy #121945, "Outline Manager" at the base). Source artwork (1600x1600) is
-  kept at icon/khp-outline-manager-icon-final-key.png.
+  Launcher icon (v1.0.4, user-chosen design 1): neon green #39FF14 key forming
+  the letter K on dark navy #121945, "KHP" in white at the base. Source
+  artwork is icon-neon-1-key-k.png in the project root.
   The foreground bitmap is the artwork scaled to 66% on a navy canvas so the
   whole design stays inside the adaptive-icon safe zone on every launcher
   mask; the background is the same navy, so the seam is invisible.

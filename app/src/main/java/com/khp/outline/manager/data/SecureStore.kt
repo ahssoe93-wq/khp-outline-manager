@@ -37,4 +37,15 @@ class SecureStore(context: Context) {
     fun removeApiUrl(serverId: String) {
         prefs.edit().remove("api_url_$serverId").apply()
     }
+
+    /** v1.0.4 App Lock: only the SHA-256 hash of the PIN is stored, never the PIN. */
+    fun putPinHash(hash: String) {
+        prefs.edit().putString("app_lock_pin_hash", hash).apply()
+    }
+
+    fun getPinHash(): String? = prefs.getString("app_lock_pin_hash", null)
+
+    fun removePinHash() {
+        prefs.edit().remove("app_lock_pin_hash").apply()
+    }
 }

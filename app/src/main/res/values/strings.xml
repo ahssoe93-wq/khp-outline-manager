@@ -13,7 +13,7 @@
     <string name="search_label">Search</string>
     <string name="settings">Settings</string>
     <string name="about">About</string>
-    <string name="about_text">KHP Outline Manager v1.0.3 — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
+    <string name="about_text">KHP Outline Manager v1.0.4 — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
     <string name="all_servers">All servers</string>
     <string name="appearance">Appearance</string>
     <string name="dark_mode">Dark</string>
@@ -22,6 +22,8 @@
     <string name="offline">Offline</string>
     <string name="sort">Sort:</string>
     <string name="sort_newest">Newest</string>
+    <string name="sort_expiry">Expiry</string>
+    <string name="exp_short">Exp %1$s</string>
 
     <string name="add_server_title">Add server</string>
     <string name="add_server_hint">Paste the Management API URL, e.g. https://1.2.3.4:8443/SECRET — or paste the installer JSON {\"apiUrl\": …, \"certSha256\": …}</string>
@@ -142,4 +144,22 @@
     <string name="backup_imported">Backup imported: %1$d servers added</string>
     <string name="backup_import_failed">Could not read that backup file.</string>
     <string name="backup_import_partial">Imported %1$d servers, %2$d failed (server unreachable or bad URL).</string>
+
+    <!-- v1.0.4 -->
+    <string name="edit_server">Edit server</string>
+    <string name="new_api_url_hint">Paste the new Management API URL — only needed if the server was reinstalled.</string>
+    <string name="server_updated">Server updated</string>
+    <string name="custom_expiry_time_hint">Defaults to the time the key is issued.</string>
+    <string name="security">Security</string>
+    <string name="app_lock">App lock (PIN)</string>
+    <string name="app_lock_hint">Ask for a PIN every time the app opens.</string>
+    <string name="set_pin_title">Set PIN</string>
+    <string name="enter_pin_title">Enter PIN</string>
+    <string name="pin_label">PIN (4 digits)</string>
+    <string name="confirm_pin_label">Confirm PIN</string>
+    <string name="pin_mismatch">PINs do not match. Try again.</string>
+    <string name="pin_invalid">Enter a 4-digit PIN.</string>
+    <string name="wrong_pin">Wrong PIN. Try again.</string>
+    <string name="unlock_title">Enter PIN to unlock</string>
+    <string name="hide_expired">Hide expired keys</string>
 </resources>

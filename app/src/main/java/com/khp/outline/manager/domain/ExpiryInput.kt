@@ -55,4 +55,13 @@ object ExpiryInput {
         val cal = Calendar.getInstance().apply { timeInMillis = epochMs }
         return "%02d:%02d".format(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
     }
+
+    /** v1.0.4: the current time as "HH:mm" (the issue-time default). */
+    fun currentTimeHhMm(): String = formatTimeHhMm(System.currentTimeMillis())
+
+    /** v1.0.4: the current time as an (hour, minute) pair. */
+    fun currentTimeHhMmPair(): Pair<Int, Int> {
+        val cal = Calendar.getInstance()
+        return cal.get(Calendar.HOUR_OF_DAY) to cal.get(Calendar.MINUTE)
+    }
 }

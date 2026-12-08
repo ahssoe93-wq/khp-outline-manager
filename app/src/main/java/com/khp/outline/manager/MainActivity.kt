@@ -3,12 +3,10 @@ package com.khp.outline.manager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,11 +19,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -75,6 +71,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -91,25 +88,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
+import com.khp.outline.manager.domain.PinLock
 import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.ui.KhpColors
 import com.khp.outline.manager.ui.KhpTheme
-import com.khp.outline.manager.ui.QrCode
-import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -124,16 +119,66 @@ class MainActivity : ComponentActivity() {
         setContent {
             // v1.0.3: dark / light mode, persisted in khp_prefs (default dark).
             var dark by remember { mutableStateOf(App.isDarkMode(application)) }
+            // v1.0.4: App Lock (PIN) — ask once per launch before showing keys.
+            var unlocked by remember { mutableStateOf(!App.isAppLockEnabled(application)) }
             KhpTheme(dark = dark) {
-                AppNav(
-                    vm = vm,
-                    darkMode = dark,
-                    onToggleDarkMode = {
-                        dark = it
-                        App.setDarkMode(application, it)
-                    },
-                )
+                if (unlocked) {
+                    AppNav(
+                        vm = vm,
+                        darkMode = dark,
+                        onToggleDarkMode = {
+                            dark = it
+                            App.setDarkMode(application, it)
+                        },
+                    )
+                } else {
+                    LockScreen(onUnlock = { unlocked = true })
+                }
             }
+        }
+    }
+}
+
+/** v1.0.4 App Lock: PIN gate shown on launch when the lock is enabled. */
+@Composable
+private fun LockScreen(onUnlock: () -> Unit) {
+    val context = LocalContext.current
+    val app = context.applicationContext as App
+    var pin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(text = stringResource(R.string.unlock_title), fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(16.dp))
+        OutlinedTextField(
+            value = pin,
+            onValueChange = {
+                val digits = it.filter { c -> c.isDigit() }.take(4)
+                pin = digits
+                error = false
+                if (digits.length == 4) {
+                    val hash = app.secureStore.getPinHash()
+                    if (hash != null && PinLock.verifyPin(digits, hash)) {
+                        onUnlock()
+                    } else {
+                        error = true
+                        pin = ""
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.pin_label)) },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            singleLine = true,
+            isError = error,
+        )
+        if (error) {
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.wrong_pin), color = KhpColors.Red, fontSize = 14.sp)
         }
     }
 }
@@ -143,9 +188,9 @@ private sealed interface Dialog {
     data object AddServer : Dialog
     data object AddKey : Dialog
     data class EditKey(val row: KeyRow) : Dialog
-    data class QrKey(val row: KeyRow) : Dialog
     data class DeleteKey(val row: KeyRow) : Dialog
-    data object DeleteServer : Dialog
+    data class DeleteServer(val serverId: String) : Dialog
+    data class EditServer(val serverId: String) : Dialog
     data object ServerSettings : Dialog
     data object RenameServer : Dialog
     data object PresetEditor : Dialog
@@ -166,6 +211,18 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     var dialog by remember { mutableStateOf<Dialog>(Dialog.None) }
     val openDrawer: () -> Unit = { scope.launch { drawerState.open() } }
     val closeDrawer: () -> Unit = { scope.launch { drawerState.close() } }
+
+    // v1.0.4: the phone Back button navigates inside the app first — dialog,
+    // drawer, settings, then back to All servers. It exits only at the root.
+    val backBlocked = dialog != Dialog.None || drawerState.isOpen || showSettings || selectedServerId != null
+    BackHandler(enabled = backBlocked) {
+        when {
+            dialog != Dialog.None -> dialog = Dialog.None
+            drawerState.isOpen -> closeDrawer()
+            showSettings -> showSettings = false
+            selectedServerId != null -> vm.selectServer(null)
+        }
+    }
 
     // Toasts from the ViewModel (already-resolved string resource ids).
     LaunchedEffect(Unit) {
@@ -188,8 +245,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
         copyText(context, row.shareUrl)
         Toast.makeText(context, context.getString(R.string.copied_link), Toast.LENGTH_SHORT).show()
     }
-    val onShareKey: (KeyRow) -> Unit = { row -> shareText(context, row.shareUrl) }
-    val onQrKey: (KeyRow) -> Unit = { row -> dialog = Dialog.QrKey(row) }
     val onEditKey: (KeyRow) -> Unit = { row -> dialog = Dialog.EditKey(row) }
     val onDeleteKey: (KeyRow) -> Unit = { row -> dialog = Dialog.DeleteKey(row) }
 
@@ -204,6 +259,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onAddServer = { closeDrawer(); dialog = Dialog.AddServer },
                 onAllServers = { vm.selectServer(null); closeDrawer() },
                 onAbout = { closeDrawer(); dialog = Dialog.About },
+                onEditServer = { dialog = Dialog.EditServer(it) },
+                onDeleteServer = { dialog = Dialog.DeleteServer(it) },
             )
         },
     ) {
@@ -220,6 +277,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onToggleDarkMode = onToggleDarkMode,
                 presets = presets,
                 onEditPresets = { dialog = Dialog.PresetEditor },
+                hideExpired = vm.hideExpired.collectAsState().value,
+                onToggleHideExpired = { vm.setHideExpired(it) },
             )
             selectedServerId == null -> ServersScreen(
                 vm = vm,
@@ -228,8 +287,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onOpenSettings = { showSettings = true },
                 onAddServer = { dialog = Dialog.AddServer },
                 onCopyKey = onCopyKey,
-                onShareKey = onShareKey,
-                onQrKey = onQrKey,
                 onEditKey = onEditKey,
                 onDeleteKey = onDeleteKey,
             )
@@ -240,12 +297,10 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     serverId = serverId,
                     onOpenDrawer = openDrawer,
                     onAddKey = { dialog = Dialog.AddKey },
-                    onDeleteServer = { dialog = Dialog.DeleteServer },
+                    onDeleteServer = { dialog = Dialog.DeleteServer(serverId) },
                     onServerSettings = { dialog = Dialog.ServerSettings },
                     onRenameServer = { dialog = Dialog.RenameServer },
                     onCopyKey = onCopyKey,
-                    onShareKey = onShareKey,
-                    onQrKey = onQrKey,
                     onEditKey = onEditKey,
                     onDeleteKey = onDeleteKey,
                 )
@@ -272,7 +327,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 dialog = Dialog.None
             },
         )
-        is Dialog.QrKey -> QrDialog(row = d.row, onDismiss = { dialog = Dialog.None })
         is Dialog.DeleteKey -> ConfirmDialog(
             titleRes = R.string.delete_key,
             bodyRes = R.string.delete_key_confirm,
@@ -280,19 +334,18 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             onDismiss = { dialog = Dialog.None },
             onConfirm = { vm.deleteKey(d.row.serverId, d.row.keyId); dialog = Dialog.None },
         )
-        Dialog.DeleteServer -> {
-            val serverId = selectedServerId
-            ConfirmDialog(
-                titleRes = R.string.delete_server,
-                bodyRes = R.string.delete_server_confirm,
-                confirmRes = R.string.delete,
-                onDismiss = { dialog = Dialog.None },
-                onConfirm = {
-                    if (serverId != null) vm.deleteServer(serverId)
-                    dialog = Dialog.None
-                },
-            )
-        }
+        is Dialog.DeleteServer -> ConfirmDialog(
+            titleRes = R.string.delete_server,
+            bodyRes = R.string.delete_server_confirm,
+            confirmRes = R.string.delete,
+            onDismiss = { dialog = Dialog.None },
+            onConfirm = { vm.deleteServer(d.serverId); dialog = Dialog.None },
+        )
+        is Dialog.EditServer -> EditServerDialog(
+            vm = vm,
+            serverId = d.serverId,
+            onDismiss = { dialog = Dialog.None },
+        )
         Dialog.ServerSettings -> {
             val serverId = selectedServerId
             if (serverId != null) ServerSettingsDialog(
@@ -320,6 +373,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
 
 // ---------------------------------------------------------------- drawer ---
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerContent(
     servers: List<ServerEntity>,
@@ -329,7 +383,11 @@ private fun DrawerContent(
     onAddServer: () -> Unit,
     onAllServers: () -> Unit,
     onAbout: () -> Unit,
+    onEditServer: (String) -> Unit,
+    onDeleteServer: (String) -> Unit,
 ) {
+    // v1.0.4: long-press a server for its Edit / Delete menu.
+    var menuServerId by remember { mutableStateOf<String?>(null) }
     ModalDrawerSheet(drawerContainerColor = KhpColors.Background) {
         Text(
             text = stringResource(R.string.app_name),
@@ -342,38 +400,56 @@ private fun DrawerContent(
                 val keys = allKeys.filter { it.serverId == server.id }
                 val total = keys.sumOf { it.trafficBytes ?: 0L }
                 val selected = server.id == selectedServerId
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .background(
-                            if (selected) {
-                                if (KhpColors.dark) Color(0xFF234A1F) else Color(0xFFDFF3C0)
-                            } else Color.Transparent,
-                            RoundedCornerShape(24.dp),
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .background(
+                                if (selected) {
+                                    if (KhpColors.dark) Color(0xFF234A1F) else Color(0xFFDFF3C0)
+                                } else Color.Transparent,
+                                RoundedCornerShape(24.dp),
+                            )
+                            .combinedClickable(
+                                onClick = { onSelectServer(server.id) },
+                                onLongClick = { menuServerId = server.id },
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (selected) {
+                            Icon(Icons.Filled.Check, contentDescription = null, tint = KhpColors.Lime)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = server.displayName.ifBlank { server.serverName },
+                            fontSize = 16.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                        .clickable { onSelectServer(server.id) }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (selected) {
-                        Icon(Icons.Filled.Check, contentDescription = null, tint = KhpColors.Lime)
                         Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = UsageFormat.formatBytes(total),
+                            color = KhpColors.OnSurfaceMuted,
+                            fontSize = 13.sp,
+                        )
                     }
-                    Text(
-                        text = server.displayName.ifBlank { server.serverName },
-                        fontSize = 16.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = UsageFormat.formatBytes(total),
-                        color = KhpColors.OnSurfaceMuted,
-                        fontSize = 13.sp,
-                    )
+                    DropdownMenu(
+                        expanded = menuServerId == server.id,
+                        onDismissRequest = { menuServerId = null },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.edit)) },
+                            onClick = { menuServerId = null; onEditServer(server.id) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delete), color = KhpColors.Red) },
+                            onClick = { menuServerId = null; onDeleteServer(server.id) },
+                        )
+                    }
                 }
             }
             item {
@@ -422,8 +498,6 @@ private fun ServersScreen(
     onOpenSettings: () -> Unit,
     onAddServer: () -> Unit,
     onCopyKey: (KeyRow) -> Unit,
-    onShareKey: (KeyRow) -> Unit,
-    onQrKey: (KeyRow) -> Unit,
     onEditKey: (KeyRow) -> Unit,
     onDeleteKey: (KeyRow) -> Unit,
 ) {
@@ -475,10 +549,11 @@ private fun ServersScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
+            // v1.0.4: slim search box (matches the approved sample).
             OutlinedTextField(
                 value = query,
                 onValueChange = { vm.setSearch(it) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
                 placeholder = { Text(stringResource(R.string.search_hint)) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
@@ -487,8 +562,9 @@ private fun ServersScreen(
                     }
                 },
                 singleLine = true,
+                textStyle = TextStyle(fontSize = 14.sp),
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
             if (query.isNotBlank()) {
                 if (searchResults.isEmpty()) {
                     EmptyState(R.string.no_keys_match, null)
@@ -499,10 +575,7 @@ private fun ServersScreen(
                                 row = row,
                                 highlighted = false,
                                 showServer = true,
-                                onClick = { onEditKey(row) },
                                 onCopy = { onCopyKey(row) },
-                                onShare = { onShareKey(row) },
-                                onQr = { onQrKey(row) },
                                 onEdit = { onEditKey(row) },
                                 onDelete = { onDeleteKey(row) },
                             )
@@ -566,8 +639,6 @@ private fun KeysScreen(
     onServerSettings: () -> Unit,
     onRenameServer: () -> Unit,
     onCopyKey: (KeyRow) -> Unit,
-    onShareKey: (KeyRow) -> Unit,
-    onQrKey: (KeyRow) -> Unit,
     onEditKey: (KeyRow) -> Unit,
     onDeleteKey: (KeyRow) -> Unit,
 ) {
@@ -691,10 +762,11 @@ private fun KeysScreen(
                 )
             }
             Spacer(Modifier.height(8.dp))
+            // v1.0.4: slim search box (matches the approved sample).
             OutlinedTextField(
                 value = query,
                 onValueChange = { vm.setSearch(it) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
                 placeholder = { Text(stringResource(R.string.search_hint)) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
@@ -703,6 +775,7 @@ private fun KeysScreen(
                     }
                 },
                 singleLine = true,
+                textStyle = TextStyle(fontSize = 14.sp),
             )
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -711,6 +784,11 @@ private fun KeysScreen(
                     selected = sortMode == SortMode.Newest,
                     onClick = { vm.setSort(SortMode.Newest) },
                     label = { Text(stringResource(R.string.sort_newest)) },
+                )
+                FilterChip(
+                    selected = sortMode == SortMode.Expiry,
+                    onClick = { vm.setSort(SortMode.Expiry) },
+                    label = { Text(stringResource(R.string.sort_expiry)) },
                 )
                 FilterChip(
                     selected = sortMode == SortMode.Traffic,
@@ -763,10 +841,7 @@ private fun KeysScreen(
                         KeyRowCard(
                             row = row,
                             highlighted = row.keyId == lastCreated,
-                            onClick = { onEditKey(row) },
                             onCopy = { onCopyKey(row) },
-                            onShare = { onShareKey(row) },
-                            onQr = { onQrKey(row) },
                             onEdit = { onEditKey(row) },
                             onDelete = { onDeleteKey(row) },
                         )
@@ -777,24 +852,22 @@ private fun KeysScreen(
     }
 }
 
-/** KHP-style key card (v1.0.3): lime left bar, thin clean lines, inline
- *  action pills, long-press menu (Copy / Edit / Delete). */
+/** Thin key card (v1.0.4, matches the approved sample): Name, usage bar,
+ *  Usage/Limit line, Exp line — nothing else. Tap (or long-press) opens the
+ *  Copy / Edit / Delete menu. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun KeyRowCard(
     row: KeyRow,
     highlighted: Boolean,
     showServer: Boolean = false,
-    onClick: () -> Unit,
     onCopy: () -> Unit,
-    onShare: () -> Unit,
-    onQr: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Card(
-        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = { menuOpen = true }),
+        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = { menuOpen = true }, onLongClick = { menuOpen = true }),
         shape = RoundedCornerShape(12.dp),
         border = androidx.compose.foundation.BorderStroke(1.dp, if (highlighted) KhpColors.Lime else KhpColors.SurfaceHigh),
         colors = CardDefaults.cardColors(
@@ -805,89 +878,77 @@ private fun KeyRowCard(
             },
         ),
     ) {
-        Row(Modifier.height(IntrinsicSize.Min)) {
-            Box(Modifier.width(4.dp).fillMaxHeight().background(KhpColors.Lime))
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = row.displayName,
-                        fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (row.isCredit && row.paidAtEpochMs == null) {
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .background(KhpColors.Amber.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.credit_badge),
-                                fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = row.trafficBytes?.let { UsageFormat.formatBytes(it) }
-                            ?: stringResource(R.string.unknown_usage),
-                        color = KhpColors.OnSurfaceMuted, fontSize = 14.sp,
-                    )
-                }
-                if (showServer) {
-                    Spacer(Modifier.height(2.dp))
-                    Text(text = row.serverName, color = KhpColors.OnSurfaceMuted, fontSize = 13.sp)
-                }
-                if (row.dataLimitBytes != null) {
-                    Spacer(Modifier.height(6.dp))
-                    val used = row.trafficBytes ?: 0L
-                    val limit = row.dataLimitBytes!!
-                    val ratio = (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat()
-                    val barColor = when {
-                        used >= limit -> KhpColors.Red
-                        used * 10 >= limit * 9 -> KhpColors.Amber
-                        else -> KhpColors.Lime
-                    }
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = barColor,
-                        trackColor = KhpColors.SurfaceHigh,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(
-                            R.string.used_of_limit,
-                            UsageFormat.formatBytes(used),
-                            UsageFormat.formatBytes(limit),
-                        ),
-                        color = KhpColors.OnSurfaceMuted, fontSize = 13.sp,
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = buildString {
-                        if (row.dataLimitBytes != null) append(UsageFormat.formatBytes(row.dataLimitBytes!!))
-                        else append(stringResource(R.string.no_gb_limit))
-                        append(" • ")
-                        if (row.expiresAtEpochMs != null) append(expiryLabel(row.expiresAtEpochMs!!))
-                        else append(stringResource(R.string.no_expiry))
-                        if (row.priceKs != null) {
-                            append(" • ")
-                            append(stringResource(R.string.price_ks, UsageFormat.formatKs(row.priceKs!!)))
-                        }
+                    text = row.displayName,
+                    fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (row.isCredit && row.paidAtEpochMs == null) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .background(KhpColors.Amber.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.credit_badge),
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
+                        )
+                    }
+                }
+            }
+            if (row.dataLimitBytes != null) {
+                Spacer(Modifier.height(6.dp))
+                val used = row.trafficBytes ?: 0L
+                val limit = row.dataLimitBytes!!
+                val ratio = (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                val barColor = when {
+                    used >= limit -> KhpColors.Red
+                    used * 10 >= limit * 9 -> KhpColors.Amber
+                    else -> KhpColors.Lime
+                }
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = barColor,
+                    trackColor = KhpColors.SurfaceHigh,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (row.dataLimitBytes != null) {
+                        stringResource(
+                            R.string.used_of_limit,
+                            UsageFormat.formatBytes(row.trafficBytes ?: 0L),
+                            UsageFormat.formatBytes(row.dataLimitBytes!!),
+                        )
+                    } else {
+                        stringResource(R.string.used, UsageFormat.formatBytes(row.trafficBytes ?: 0L)) +
+                            " • " + stringResource(R.string.no_gb_limit)
+                    },
+                    color = KhpColors.OnSurfaceMuted, fontSize = 13.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = when {
+                        row.expiresAtEpochMs == null -> stringResource(R.string.no_expiry)
+                        row.isExpired -> stringResource(R.string.expired)
+                        else -> stringResource(
+                            R.string.exp_short,
+                            ExpiryInput.formatDateDdMmYyyy(row.expiresAtEpochMs!!),
+                        )
                     },
                     color = if (row.isExpired) KhpColors.Red else KhpColors.OnSurfaceMuted,
                     fontSize = 13.sp,
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionPill(R.string.copy, onCopy)
-                    ActionPill(R.string.share, onShare)
-                    ActionPill(R.string.qr_code, onQr)
-                    ActionPill(R.string.edit, onEdit)
-                }
+            }
+            if (showServer) {
+                Spacer(Modifier.height(2.dp))
+                Text(text = row.serverName, color = KhpColors.OnSurfaceMuted, fontSize = 13.sp)
             }
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -904,33 +965,6 @@ private fun KeyRowCard(
                 onClick = { menuOpen = false; onDelete() },
             )
         }
-    }
-}
-
-@Composable
-private fun ActionPill(labelRes: Int, onClick: () -> Unit) {
-    OutlinedButton(
-        onClick = onClick,
-        modifier = Modifier.height(32.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, KhpColors.SurfaceHigh),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = KhpColors.OnBackground),
-    ) {
-        Text(stringResource(labelRes), fontSize = 13.sp)
-    }
-}
-
-@Composable
-private fun expiryLabel(expiresAt: Long): String {
-    val now = System.currentTimeMillis()
-    val fmt = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
-    return when {
-        expiresAt < now -> stringResource(R.string.expired)
-        expiresAt - now < 7L * 24 * 60 * 60 * 1000 -> {
-            val days = ((expiresAt - now) / (24 * 60 * 60 * 1000)).toInt() + 1
-            stringResource(R.string.expires_in_days, days)
-        }
-        else -> stringResource(R.string.expires_on, fmt.format(Date(expiresAt)))
     }
 }
 
@@ -1012,14 +1046,17 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
 }
 
 /** v1.0.3 Add key: tap a preset to issue immediately; Custom section for
- *  custom GB / date / time / price; Credit toggle applies to either path. */
+ *  custom GB / date / time / price; Credit toggle applies to either path.
+ *  v1.0.4: Name field at the top; expiry time defaults to the issue time. */
 @Composable
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val presets by vm.presets.collectAsState()
+    var name by remember { mutableStateOf("") }
     var isCredit by remember { mutableStateOf(false) }
     var customGb by remember { mutableStateOf("") }
     var customDate by remember { mutableStateOf("") }
-    var customTime by remember { mutableStateOf("23:59") }
+    // v1.0.4: default expiry time is the time the key is issued (now), not 23:59.
+    var customTime by remember { mutableStateOf(ExpiryInput.currentTimeHhMm()) }
     var customPrice by remember { mutableStateOf("") }
     var errorRes by remember { mutableStateOf<Int?>(null) }
     val timeOptions = listOf("00:00", "06:00", "12:00", "18:00", "23:59")
@@ -1031,9 +1068,9 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         if (customDate.isNotBlank() && dateMs == null) { errorRes = R.string.invalid_date; return }
         val price = customPrice.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
         if (customPrice.isNotBlank() && price == null) { errorRes = R.string.invalid_price; return }
-        val time = ExpiryInput.parseTimeHhMm(customTime) ?: (23 to 59)
+        val time = ExpiryInput.parseTimeHhMm(customTime) ?: ExpiryInput.currentTimeHhMmPair()
         val expiresAt = dateMs?.let { ExpiryInput.combine(it, time.first, time.second) }
-        vm.createKey(gb = gb, expiresAtEpochMs = expiresAt, isCredit = isCredit, priceKs = price)
+        vm.createKey(gb = gb, expiresAtEpochMs = expiresAt, isCredit = isCredit, priceKs = price, name = name)
         onDismiss()
     }
 
@@ -1045,9 +1082,16 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.key_name)) },
+                    placeholder = { Text(stringResource(R.string.key_name)) },
+                    singleLine = true,
+                )
                 Text(stringResource(R.string.preset), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 presets.forEach { preset ->
-                    PresetRow(preset = preset, onClick = { vm.createKeyWithPreset(preset, isCredit); onDismiss() })
+                    PresetRow(preset = preset, onClick = { vm.createKeyWithPreset(preset, isCredit, name); onDismiss() })
                 }
                 TextButton(onClick = onEditPresets, contentPadding = PaddingValues(0.dp)) {
                     Text(stringResource(R.string.edit_presets), color = KhpColors.Lime)
@@ -1069,7 +1113,15 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     placeholder = { Text("dd/mm/yyyy") },
                     singleLine = true,
                 )
-                Text(stringResource(R.string.custom_expiry_time), fontSize = 14.sp, color = KhpColors.OnSurfaceMuted)
+                OutlinedTextField(
+                    value = customTime,
+                    onValueChange = { customTime = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.custom_expiry_time)) },
+                    placeholder = { Text("HH:mm") },
+                    singleLine = true,
+                )
+                Text(stringResource(R.string.custom_expiry_time_hint), fontSize = 12.sp, color = KhpColors.OnSurfaceMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     timeOptions.forEach { t ->
                         OutlinedButton(
@@ -1353,6 +1405,76 @@ private fun RenameServerDialog(vm: MainViewModel, serverId: String, onDismiss: (
     )
 }
 
+/** v1.0.4: rename + replace the Management API URL (the server was
+ *  reinstalled and its URL changed). The new URL is validated against the
+ *  server before it is saved. */
+@Composable
+private fun EditServerDialog(vm: MainViewModel, serverId: String, onDismiss: () -> Unit) {
+    val servers by vm.servers.collectAsState()
+    val server = servers.firstOrNull { it.id == serverId }
+    var name by remember { mutableStateOf(server?.displayName ?: "") }
+    var apiUrl by remember { mutableStateOf<String?>(null) }
+    var trust by remember { mutableStateOf(server?.trustSelfSigned ?: false) }
+    var errorRes by remember { mutableStateOf<Int?>(null) }
+    var errorDetails by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(serverId) {
+        apiUrl = vm.getServerApiUrl(serverId) ?: ""
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.edit_server), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.server_name)) },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = apiUrl ?: "",
+                    onValueChange = { apiUrl = it; errorRes = null; errorDetails = null },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.api_url_label)) },
+                    singleLine = false,
+                    minLines = 2,
+                )
+                Text(stringResource(R.string.new_api_url_hint), color = KhpColors.OnSurfaceMuted, fontSize = 13.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = trust, onCheckedChange = { trust = it })
+                    Text(stringResource(R.string.trust_self_signed), fontSize = 14.sp)
+                }
+                if (errorRes != null) {
+                    Text(text = stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
+                    if (errorDetails != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(text = errorDetails!!, color = KhpColors.Red, fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (name.isBlank()) return@Button
+                    busy = true
+                    vm.updateServerApiUrl(serverId, name.trim(), apiUrl ?: "", trust) { ok, err, details ->
+                        busy = false
+                        if (ok) onDismiss() else { errorRes = err; errorDetails = details }
+                    }
+                },
+                enabled = !busy && apiUrl != null,
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+            ) {
+                if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
+                else Text(stringResource(R.string.save), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
 @Composable
 private fun ServerSettingsDialog(vm: MainViewModel, serverId: String, onDismiss: () -> Unit) {
     val servers by vm.servers.collectAsState()
@@ -1401,41 +1523,6 @@ private fun ServerSettingsDialog(vm: MainViewModel, serverId: String, onDismiss:
 }
 
 @Composable
-private fun QrDialog(row: KeyRow, onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val bitmap = remember(row.shareUrl) { QrCode.encode(row.shareUrl) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(row.displayName, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                if (bitmap != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = stringResource(R.string.qr_code),
-                        modifier = Modifier.size(280.dp).background(Color.White),
-                    )
-                } else {
-                    Text(stringResource(R.string.error_generic), color = KhpColors.Red)
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(row.shareUrl, color = KhpColors.OnSurfaceMuted, fontSize = 12.sp)
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (bitmap != null) shareQrImage(context, bitmap, row.displayName)
-                    onDismiss()
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-            ) { Text(stringResource(R.string.share), fontWeight = FontWeight.Bold) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } },
-    )
-}
-
-@Composable
 private fun ConfirmDialog(titleRes: Int, bodyRes: Int, confirmRes: Int, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1463,12 +1550,19 @@ private fun SettingsScreen(
     onToggleDarkMode: (Boolean) -> Unit,
     presets: List<KeyPreset>,
     onEditPresets: () -> Unit,
+    hideExpired: Boolean,
+    onToggleHideExpired: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
+    val app = context.applicationContext as App
     var lang by remember {
         val prefs = context.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
         mutableStateOf(prefs.getString("language", "") ?: "")
     }
+    // v1.0.4: App Lock (PIN) state.
+    var lockEnabled by remember { mutableStateOf(App.isAppLockEnabled(app)) }
+    var showSetPin by remember { mutableStateOf(false) }
+    var showEnterPin by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -1504,6 +1598,26 @@ private fun SettingsScreen(
                 onToggleDarkMode(false)
             }
             Spacer(Modifier.height(16.dp))
+            Text(stringResource(R.string.security), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.app_lock), fontSize = 16.sp)
+                    Text(stringResource(R.string.app_lock_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                }
+                Switch(
+                    checked = lockEnabled,
+                    onCheckedChange = { want ->
+                        if (want) showSetPin = true else showEnterPin = true
+                    },
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.hide_expired), fontSize = 16.sp)
+                }
+                Switch(checked = hideExpired, onCheckedChange = onToggleHideExpired)
+            }
+            Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.key_presets), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             presets.forEach { preset ->
                 Text(
@@ -1526,7 +1640,118 @@ private fun SettingsScreen(
             Text(stringResource(R.string.about), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Text(stringResource(R.string.about_text), color = KhpColors.OnSurfaceMuted)
         }
+        if (showSetPin) {
+            SetPinDialog(
+                onDismiss = { showSetPin = false },
+                onSet = { pin ->
+                    app.secureStore.putPinHash(PinLock.hashPin(pin))
+                    App.setAppLockEnabled(app, true)
+                    lockEnabled = true
+                    showSetPin = false
+                },
+            )
+        }
+        if (showEnterPin) {
+            EnterPinDialog(
+                onDismiss = { showEnterPin = false },
+                onVerified = {
+                    app.secureStore.removePinHash()
+                    App.setAppLockEnabled(app, false)
+                    lockEnabled = false
+                    showEnterPin = false
+                },
+            )
+        }
     }
+}
+
+/** v1.0.4: set a new 4-digit PIN (PIN + confirm must match). */
+@Composable
+private fun SetPinDialog(onDismiss: () -> Unit, onSet: (String) -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var errorRes by remember { mutableStateOf<Int?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.set_pin_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { pin = it.filter { c -> c.isDigit() }.take(4) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.pin_label)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = confirm,
+                    onValueChange = { confirm = it.filter { c -> c.isDigit() }.take(4) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.confirm_pin_label)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                )
+                if (errorRes != null) {
+                    Text(stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (!PinLock.isValidPin(pin)) { errorRes = R.string.pin_invalid; return@Button }
+                    if (pin != confirm) { errorRes = R.string.pin_mismatch; return@Button }
+                    onSet(pin)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+            ) { Text(stringResource(R.string.save), fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/** v1.0.4: enter the current PIN (to turn the lock off). Verifies on the 4th digit. */
+@Composable
+private fun EnterPinDialog(onDismiss: () -> Unit, onVerified: () -> Unit) {
+    val context = LocalContext.current
+    val app = context.applicationContext as App
+    var pin by remember { mutableStateOf("") }
+    var wrong by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.enter_pin_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = {
+                        val digits = it.filter { c -> c.isDigit() }.take(4)
+                        pin = digits
+                        wrong = false
+                        if (digits.length == 4) {
+                            val hash = app.secureStore.getPinHash()
+                            if (hash != null && PinLock.verifyPin(digits, hash)) onVerified()
+                            else { wrong = true; pin = "" }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.pin_label)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    isError = wrong,
+                )
+                if (wrong) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(stringResource(R.string.wrong_pin), color = KhpColors.Red, fontSize = 14.sp)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
 }
 
 @Composable
@@ -1556,30 +1781,4 @@ private fun stringResource(resId: Int, vararg args: Any): String {
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("KHP Outline key", text))
-}
-
-private fun shareText(context: Context, text: String) {
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, text)
-    }
-    context.startActivity(Intent.createChooser(intent, null))
-}
-
-private fun shareQrImage(context: Context, bitmap: Bitmap, name: String) {
-    try {
-        val dir = File(context.cacheDir, "qr").apply { mkdirs() }
-        val file = File(dir, "khp-key-qr.png")
-        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
-        val uri: Uri = FileProvider.getUriForFile(context, "com.khp.outline.manager.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TEXT, name)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, null))
-    } catch (e: Exception) {
-        Toast.makeText(context, context.getString(R.string.error_generic), Toast.LENGTH_SHORT).show()
-    }
 }

@@ -7,12 +7,15 @@ import java.util.Calendar
 
 /** One sellable preset: months, GB, price in Ks. v1.0.3. */
 data class KeyPreset(val months: Int, val gb: Long, val priceKs: Long) {
+    /**
+     * v1.0.4: expiry keeps the ISSUE time of day (the time the key is
+     * issued), months later — NOT 23:59. A key issued at 14:26 expires at
+     * 14:26 on the expiry date.
+     */
     fun expiryEpochMs(now: Long = System.currentTimeMillis()): Long {
         val cal = Calendar.getInstance().apply {
             timeInMillis = now
-            set(Calendar.HOUR_OF_DAY, 23)
-            set(Calendar.MINUTE, 59)
-            set(Calendar.SECOND, 59)
+            set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
             add(Calendar.MONTH, months)
         }

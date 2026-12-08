@@ -161,6 +161,54 @@ class OutlineRepository(
             AddServerResult.Added(id)
         }
 
+    /** v1.0.4: replace a server's Management API URL (the server was
+     *  reinstalled and its URL changed). The new URL is validated with
+     *  GET /server first, exactly like addServer; the server's keys are
+     *  untouched (they live on the server, not in the URL). */
+    suspend fun updateServerApiUrl(
+        serverId: String,
+        rawInput: String,
+        trustSelfSigned: Boolean,
+    ): AddServerResult = withContext(Dispatchers.IO) {
+        if (rawInput.trim().startsWith("ss://")) {
+            return@withContext AddServerResult.Failed(ApiError.Generic)
+        }
+        val parsed = parseServerInput(rawInput)
+            ?: return@withContext AddServerResult.Failed(ApiError.Generic)
+        if (!isPlausibleApiUrl(parsed.apiUrl)) {
+            return@withContext AddServerResult.Failed(ApiError.Generic)
+        }
+        val mode: TrustMode = when {
+            !parsed.certSha256.isNullOrBlank() -> TrustMode.PinSha256(parsed.certSha256)
+            trustSelfSigned -> TrustMode.TrustAll
+            else -> TrustMode.SystemTrust
+        }
+        try {
+            api.getServer(parsed.apiUrl, mode)
+        } catch (e: Exception) {
+            return@withContext AddServerResult.Failed(api.classifyError(e), detailOf(e))
+        }
+        val entity = db.serverDao().getById(serverId)
+            ?: return@withContext AddServerResult.Failed(ApiError.Generic)
+        try {
+            secureStore.putApiUrl(serverId, parsed.apiUrl)
+            db.serverDao().upsert(
+                entity.copy(
+                    certSha256 = parsed.certSha256,
+                    trustSelfSigned = trustSelfSigned,
+                ),
+            )
+        } catch (e: Exception) {
+            return@withContext AddServerResult.Failed(ApiError.Storage, detailOf(e))
+        }
+        AddServerResult.Added(serverId)
+    }
+
+    /** v1.0.4: the stored Management API URL (for the Edit server dialog). */
+    suspend fun getServerApiUrl(serverId: String): String? = withContext(Dispatchers.IO) {
+        secureStore.getApiUrl(serverId)
+    }
+
     /** Refresh one server's keys + usage from the API into the cache. */
     suspend fun refreshServer(serverId: String): Result<Unit> = withContext(Dispatchers.IO) {
         val entity = db.serverDao().getById(serverId)
@@ -220,6 +268,9 @@ class OutlineRepository(
      * limit, app-side expiry, credit flag and price. Returns the new key id,
      * or null on failure. A failed data-limit step does not fail the create —
      * the key exists and the limit can be set later from Edit.
+     *
+     * v1.0.4: [customName] is the name the user typed in Add key; blank
+     * falls back to the auto name ("Key N").
      */
     suspend fun createKey(
         serverId: String,
@@ -227,11 +278,13 @@ class OutlineRepository(
         expiresAtEpochMs: Long? = null,
         isCredit: Boolean = false,
         priceKs: Long? = null,
+        customName: String? = null,
     ): String? = withContext(Dispatchers.IO) {
         val entity = db.serverDao().getById(serverId) ?: return@withContext null
         val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext null
         val cached = db.keyDao().getForServer(serverId)
-        val name = AutoName.nextKeyName(cached.map { it.name }, cached.map { it.keyId })
+        val name = customName?.takeIf { it.isNotBlank() }
+            ?: AutoName.nextKeyName(cached.map { it.name }, cached.map { it.keyId })
         try {
             val created = api.createKey(apiUrl, trustModeFor(entity), name)
             if (gb != null) {

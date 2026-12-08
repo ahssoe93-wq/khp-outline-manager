@@ -11,10 +11,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 
 /**
- * KHP theme (v1.0.3: dark AND light).
+ * KHP theme (v1.0.4: dark AND light).
  *
- * Dark: dark navy + lime (the KHP look). Light: warm off-white background
- * (as in the light-mode long-press sample) with the same lime accent.
+ * Dark: dark navy + neon green (the KHP look). Light: warm off-white
+ * background (as in the light-mode long-press sample) with the same neon
+ * green accent.
  *
  * [KhpColors.dark] is a Compose state; the colour getters read it, so every
  * composable using a KhpColors value recomposes when the mode flips — no
@@ -23,8 +24,9 @@ import androidx.compose.material3.Typography
 object KhpColors {
     var dark by mutableStateOf(true)
 
-    val Lime = Color(0xFFA3E635)
-    val LimeDark = Color(0xFF84CC16)
+    /** v1.0.4: neon green replaces lime (user decision 2026-12-08). */
+    val Lime = Color(0xFF39FF14)
+    val LimeDark = Color(0xFF2CC80E)
     val Background: Color get() = if (dark) Color(0xFF121212) else Color(0xFFF7F4EC)
     val Surface: Color get() = if (dark) Color(0xFF1E1E1E) else Color(0xFFFFFFFF)
     val SurfaceHigh: Color get() = if (dark) Color(0xFF2A2A2A) else Color(0xFFEFEAE0)
@@ -48,8 +50,8 @@ private val DarkScheme = darkColorScheme(
 )
 
 private val LightScheme = lightColorScheme(
-    primary = Color(0xFF65A30D),
-    onPrimary = Color.White,
+    primary = KhpColors.Lime,
+    onPrimary = Color.Black,
     secondary = KhpColors.LimeDark,
     background = Color(0xFFF7F4EC),
     surface = Color(0xFFFFFFFF),

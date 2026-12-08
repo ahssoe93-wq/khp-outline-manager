@@ -39,4 +39,11 @@ class ExpiryInputTest {
         assertEquals("31/12/2026", ExpiryInput.formatDateDdMmYyyy(combined))
         assertEquals("23:59", ExpiryInput.formatTimeHhMm(combined))
     }
+
+    @Test
+    fun currentTimeIsValidHhMm() {
+        val text = ExpiryInput.currentTimeHhMm()
+        val parsed = ExpiryInput.parseTimeHhMm(text)
+        assertEquals(text, "%02d:%02d".format(parsed!!.first, parsed.second))
+    }
 }

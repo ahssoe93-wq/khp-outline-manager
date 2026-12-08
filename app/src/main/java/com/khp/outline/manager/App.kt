@@ -47,7 +47,7 @@ class App : Application() {
             AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
         }
 
-        /** v1.0.3: dark mode preference (default dark). */
+        /** v1.0.4: dark mode preference (default dark). */
         fun isDarkMode(app: Application): Boolean =
             app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
                 .getBoolean("dark_mode", true)
@@ -55,6 +55,26 @@ class App : Application() {
         fun setDarkMode(app: Application, dark: Boolean) {
             app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
                 .edit().putBoolean("dark_mode", dark).apply()
+        }
+
+        /** v1.0.4: App Lock (PIN) enabled flag. */
+        fun isAppLockEnabled(app: Application): Boolean =
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .getBoolean("app_lock", false)
+
+        fun setAppLockEnabled(app: Application, enabled: Boolean) {
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .edit().putBoolean("app_lock", enabled).apply()
+        }
+
+        /** v1.0.4: hide expired keys from the list (default off). */
+        fun isHideExpired(app: Application): Boolean =
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .getBoolean("hide_expired", false)
+
+        fun setHideExpired(app: Application, hide: Boolean) {
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .edit().putBoolean("hide_expired", hide).apply()
         }
     }
 }

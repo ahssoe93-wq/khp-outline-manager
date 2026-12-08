@@ -13,7 +13,7 @@
     <string name="search_label">ရှာရန်</string>
     <string name="settings">ဆက်တင်များ</string>
     <string name="about">အကြောင်း</string>
-    <string name="about_text">KHP Outline Manager v1.0.3 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="about_text">KHP Outline Manager v1.0.4 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
     <string name="all_servers">ဆာဗာအားလုံး</string>
     <string name="appearance">အမြင်ပုံစံ</string>
     <string name="dark_mode">အမှောင်ပုံစံ</string>
@@ -142,4 +142,24 @@
     <string name="backup_imported">အရန်ဖိုင် ပြန်သွင်းပြီးပါပြီ: ဆာဗာ %1$d ခု ထည့်ပြီးပါပြီ</string>
     <string name="backup_import_failed">အဲဒီအရန်ဖိုင်ကို ဖတ်၍ မရပါ။</string>
     <string name="backup_import_partial">ဆာဗာ %1$d ခု သွင်းပြီးပါပြီ၊ %2$d ခု မအောင်ပါ (ဆာဗာ ဆက်သွယ်၍ မရခြင်း သို့မဟုတ် URL မှားနေခြင်း)။</string>
+
+    <!-- v1.0.4 -->
+    <string name="sort_expiry">သက်တမ်းကုန်</string>
+    <string name="exp_short">သက်တမ်းကုန် %1$s</string>
+    <string name="edit_server">ဆာဗာပြင်ရန်</string>
+    <string name="new_api_url_hint">Management API URL အသစ်ကို ကပ်ပါ — ဆာဗာကို ပြန်တင်ထားမှသာ လိုပါတယ်။</string>
+    <string name="server_updated">ဆာဗာ ပြင်ပြီးပါပြီ</string>
+    <string name="custom_expiry_time_hint">သော့ထုတ်တဲ့ အချိန်ကို အလိုအလျောက် သုံးပါတယ်။</string>
+    <string name="security">လုံခြုံရေး</string>
+    <string name="app_lock">အက်(ပ်) လော့ (PIN)</string>
+    <string name="app_lock_hint">အက်(ပ်) ဖွင့်တိုင်း PIN တောင်းမည်။</string>
+    <string name="set_pin_title">PIN သတ်မှတ်ရန်</string>
+    <string name="enter_pin_title">PIN ရိုက်ပါ</string>
+    <string name="pin_label">PIN (ဂဏန်း ၄ လုံး)</string>
+    <string name="confirm_pin_label">PIN အတည်ပြုရန်</string>
+    <string name="pin_mismatch">PIN နှစ်ခု မတူပါ။ ပြန်ရိုက်ပါ။</string>
+    <string name="pin_invalid">ဂဏန်း ၄ လုံးပါ PIN ရိုက်ပါ။</string>
+    <string name="wrong_pin">PIN မှားနေပါတယ်။ ပြန်ရိုက်ပါ။</string>
+    <string name="unlock_title">ဖွင့်ဖို့ PIN ရိုက်ပါ</string>
+    <string name="hide_expired">သက်တမ်းကုန်သော့များ ဝှက်ရန်</string>
 </resources>

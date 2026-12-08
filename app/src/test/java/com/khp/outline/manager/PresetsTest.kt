@@ -1,5 +1,6 @@
 package com.khp.outline.manager
 
+import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.KeyPresets
 import org.junit.Assert.assertEquals
@@ -39,11 +40,13 @@ class PresetsTest {
     }
 
     @Test
-    fun presetExpiryIsMonthsFromNowAt2359() {
-        val now = 1_770_000_000_000L // 2026-02-02-ish, midday-ish
+    fun presetExpiryKeepsIssueTime() {
+        val now = 1_770_000_000_000L // 2026-02-02-ish
         val expiry = KeyPreset(1, 400, 4_000).expiryEpochMs(now)
         assertTrue(expiry > now)
-        // Expiry is at 23:59 on the day one month later (within a day of +1mo).
+        // v1.0.4: the time of day is the issue time, not 23:59.
+        assertEquals(ExpiryInput.formatTimeHhMm(now), ExpiryInput.formatTimeHhMm(expiry))
+        // Expiry is one month later (within a day of +1mo).
         val oneMonthMs = 31L * 24 * 60 * 60 * 1000
         assertTrue(expiry - now < oneMonthMs)
         assertTrue(expiry - now > 27L * 24 * 60 * 60 * 1000)
