@@ -93,3 +93,72 @@ Research brief (API reference + Keeper architecture): `research/API_BRIEF.md` (w
   installing this build. End-to-end coverage here: real local TLS server
   (self-signed cert, real Outline API JSON shapes) + the dispatcher
   regression test above.
+
+## v1.0.3 — Drawer, presets, credit, theme, key-list redesign, full backup (user build order 2026-12-08 05:53)
+- 9 features, exactly as ordered (samples in the project root matched):
+  1. Side slide drawer (`ModalNavigationDrawer`): server list with traffic,
+     selected server as a green pill with ✓, "+ Add server", "All servers",
+     "About". Hamburger on both screens opens it.
+  2. Menu bar (Keeper style): hamburger + search/refresh/overflow; FAB
+     bottom-right opens the Add key dialog. Kept simple.
+  3. Add key with presets: 1M 400GB 4,000 / 2M 1000GB 7,000 / 3M 1500GB
+     10,000 Ks; tap a preset and the key is issued immediately. Presets are
+     user-editable (Settings → Key presets, stored in `khp_prefs` as JSON,
+     defaults = his KHP presets). Custom GB, custom expiry date
+     (dd/mm/yyyy, strict parse) + time (00:00/06:00/12:00/18:00/23:59,
+     default 23:59), custom price in the same dialog; all-empty custom =
+     plain one-tap key.
+  4. Credit toggle on Add key (applies to preset and custom creates) and
+     in Edit; credit keys are excluded from sales totals until marked Paid
+     (Edit → "Mark as paid", or the sales line counts them only once paid).
+     New Room columns `isCredit` / `priceKs` / `paidAtEpochMs` on `keys`
+     (DB v1→2, real `Migration(1,2)`, additive only — no data loss).
+  5. Dark / Light mode toggle (Settings → Appearance, persisted
+     `dark_mode`, default dark). `KhpColors` is now theme-aware (a
+     `mutableStateOf`-backed `dark` flag; all 59 call sites recompose on
+     toggle, no call-site changes). Light palette from the light-mode
+     sample: warm off-white #F7F4EC background, white cards, same lime.
+  6. Keys shown as KHP-style cards: lime left bar + outline, name, usage,
+     usage bar, "No GB limit • No expiry" line, price, inline
+     Copy / Share / QR / Edit pills. The bottom sheet is REMOVED.
+  7. Long-press a key → DropdownMenu with Copy / Edit / Delete
+     (Delete in red). Tap opens the single combined Edit dialog (name, GB
+     limit, expiry date/time, price, Credit, Mark-as-paid) — it replaces
+     the three separate Rename/Limit/Expiry dialogs.
+  8. Full backup / restore INSIDE the app: v2 JSON format — every server +
+     every key with its Shadowsocks password (parsed from the cached
+     accessUrl), data limit, expiry, credit, price, paid. Restore matches
+     existing keys BY PASSWORD (pure planner `domain/RestorePlan.kt`:
+     same password+name+limit → skip; name/limit differs → update; no
+     match → create WITH the backup's password), renames/re-limits as
+     needed and syncs local meta in all cases. Safety: after the first
+     create on a server the returned password is verified against the
+     requested one — if the server ignored it, the key is deleted and the
+     rest of that server's keys count as failed (never create wrong-
+     password keys silently). v1 backup files still import (expiries only).
+     Restore to a DIFFERENT (new) server requires editing the backup
+     file's `apiUrl` to the new server's URL first.
+  9. Existing features kept working: Add server, key list, GB limit,
+     expiry. Sort gains "Newest" (key id descending) and it is the
+     default. Server Online/Offline dot in the keys top bar.
+- TESTS: 63/63 pass (43 existing + 20 new): `PresetsTest` (defaults,
+  JSON round-trip, invalid → null), `BackupCodecTest` (v2 round-trip,
+  password-less keys skipped on import, v1 import, junk rejected),
+  `RestorePlanTest` (skip/update/create by password, incl. same-name-
+  different-password → create), `ExpiryInputTest` (dd/mm/yyyy + HH:mm,
+  strict), `OutlineApiTest` +2 (create sends password in body; getKeys
+  parses the `password` field).
+- E2E RESTORE (mock server, `tools/test_restore_e2e.py`): create with a
+  chosen password + 400 GB limit → delete → recreate with the same
+  password + limit → the restored accessUrl is BYTE-IDENTICAL to the
+  original link. PASS. The mock server (`tools/mock_outline_server.py`)
+  now honours a `password` field in POST /access-keys, like the real API.
+- VERSION: versionCode 4, versionName 1.0.3. APKs:
+  `app/build/outputs/apk/debug/app-debug.apk` (19,045,852 bytes),
+  `app/build/outputs/apk/release/app-release.apk` (1,740,130 bytes, R8).
+- NOT YET VERIFIED ON A REAL PHONE: the "Test" server connection lives
+  on the user's phone and cannot be reached from here, so the on-phone
+  backup → delete → restore flow was verified at the API level (unit
+  tests + mock-server e2e above), not by tapping the app on his phone.
+  He should test: Add key via preset, Credit + Mark-as-paid, light mode,
+  long-press menu, and a full backup → delete a test key → restore.

@@ -9,6 +9,7 @@ import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.AutoName
+import com.khp.outline.manager.domain.RestorePlan
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageFormat
 import kotlinx.coroutines.Dispatchers
@@ -30,8 +31,16 @@ data class KeyRow(
     val trafficBytes: Long?,
     val dataLimitBytes: Long?,
     val expiresAtEpochMs: Long?,
+    /** v1.0.3: credit sale (excluded from sales totals until paid). */
+    val isCredit: Boolean = false,
+    /** v1.0.3: agreed price in Ks (null = no price recorded). */
+    val priceKs: Long? = null,
+    /** v1.0.3: when a credit key was paid (null = unpaid). */
+    val paidAtEpochMs: Long? = null,
 ) {
     val isExpired: Boolean get() = expiresAtEpochMs != null && expiresAtEpochMs < System.currentTimeMillis()
+    /** Counts as a paid sale: has a price and is not an unpaid credit key. */
+    val isPaidSale: Boolean get() = priceKs != null && (!isCredit || paidAtEpochMs != null)
 }
 
 data class ServerRow(
@@ -86,6 +95,9 @@ class OutlineRepository(
         trafficBytes = key.trafficBytes,
         dataLimitBytes = key.dataLimitBytes,
         expiresAtEpochMs = key.expiresAtEpochMs,
+        isCredit = key.isCredit,
+        priceKs = key.priceKs,
+        paidAtEpochMs = key.paidAtEpochMs,
     )
 
     /** Parse pasted input: bare Management API URL, or installer JSON. */
@@ -177,6 +189,10 @@ class OutlineRepository(
                     trafficBytes = transfer[rk.id],
                     dataLimitBytes = rk.dataLimitBytes,
                     expiresAtEpochMs = prev?.expiresAtEpochMs, // app-side expiry survives refresh
+                    // v1.0.3: local sales meta survives refresh too.
+                    isCredit = prev?.isCredit ?: false,
+                    priceKs = prev?.priceKs,
+                    paidAtEpochMs = prev?.paidAtEpochMs,
                     updatedAt = now,
                 )
             }
@@ -199,19 +215,72 @@ class OutlineRepository(
         return failed
     }
 
-    /** One-tap create with auto-name "Key N". Returns the new key id, or null. */
-    suspend fun createKey(serverId: String): String? = withContext(Dispatchers.IO) {
+    /**
+     * Create a key with options (v1.0.3). Preset/custom create: optional GB
+     * limit, app-side expiry, credit flag and price. Returns the new key id,
+     * or null on failure. A failed data-limit step does not fail the create —
+     * the key exists and the limit can be set later from Edit.
+     */
+    suspend fun createKey(
+        serverId: String,
+        gb: Long? = null,
+        expiresAtEpochMs: Long? = null,
+        isCredit: Boolean = false,
+        priceKs: Long? = null,
+    ): String? = withContext(Dispatchers.IO) {
         val entity = db.serverDao().getById(serverId) ?: return@withContext null
         val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext null
         val cached = db.keyDao().getForServer(serverId)
         val name = AutoName.nextKeyName(cached.map { it.name }, cached.map { it.keyId })
         try {
             val created = api.createKey(apiUrl, trustModeFor(entity), name)
+            if (gb != null) {
+                runCatching {
+                    api.setDataLimit(apiUrl, trustModeFor(entity), created.id, UsageFormat.gbToBytes(gb))
+                }
+            }
             refreshServer(serverId)
+            val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == created.id }
+            if (key != null) {
+                db.keyDao().upsert(
+                    key.copy(
+                        expiresAtEpochMs = expiresAtEpochMs,
+                        isCredit = isCredit,
+                        priceKs = priceKs,
+                        paidAtEpochMs = null,
+                    ),
+                )
+            }
             created.id
         } catch (e: Exception) {
             null
         }
+    }
+
+    /** Mark a credit key as paid (sales totals count it from now on). */
+    suspend fun markKeyPaid(serverId: String, keyId: String) {
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
+        db.keyDao().upsert(key.copy(paidAtEpochMs = System.currentTimeMillis()))
+    }
+
+    /** Store the Edit dialog's local fields (expiry/credit/price/paid) for a key. */
+    suspend fun updateKeyMeta(
+        serverId: String,
+        keyId: String,
+        isCredit: Boolean,
+        priceKs: Long?,
+        paidAtEpochMs: Long?,
+        expiresAtEpochMs: Long?,
+    ) {
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
+        db.keyDao().upsert(
+            key.copy(
+                isCredit = isCredit,
+                priceKs = priceKs,
+                paidAtEpochMs = paidAtEpochMs,
+                expiresAtEpochMs = expiresAtEpochMs,
+            ),
+        )
     }
 
     suspend fun renameKey(serverId: String, keyId: String, name: String): Boolean =
@@ -300,7 +369,211 @@ class OutlineRepository(
         }.map { (server, key) -> toKeyRow(server, key) }
     }
 
-    /** Build the backup payload from current state. */
+    /**
+     * Build the FULL backup payload (v2, v1.0.3): every server + every key
+     * with its password (parsed from the cached accessUrl), data limit and
+     * local meta. Keys whose password cannot be parsed are skipped and
+     * counted. Refresh is best-effort first so the cache is fresh; a server
+     * that cannot be reached still backs up from its cache.
+     * Returns (servers, skippedKeys).
+     */
+    suspend fun buildFullBackup(): Pair<List<BackupCodec.FullBackupServer>, Int> =
+        withContext(Dispatchers.IO) {
+            val out = mutableListOf<BackupCodec.FullBackupServer>()
+            var skipped = 0
+            for (server in db.serverDao().getAll()) {
+                val apiUrl = secureStore.getApiUrl(server.id) ?: continue
+                runCatching { refreshServer(server.id) }
+                val keys = mutableListOf<BackupCodec.FullBackupKey>()
+                for (key in db.keyDao().getForServer(server.id)) {
+                    val password = SsLink.parse(key.accessUrl)?.password
+                    if (password.isNullOrBlank()) {
+                        skipped++
+                        continue
+                    }
+                    keys += BackupCodec.FullBackupKey(
+                        name = key.name,
+                        password = password,
+                        dataLimitBytes = key.dataLimitBytes,
+                        expiresAtEpochMs = key.expiresAtEpochMs,
+                        isCredit = key.isCredit,
+                        priceKs = key.priceKs,
+                        paidAtEpochMs = key.paidAtEpochMs,
+                    )
+                }
+                out += BackupCodec.FullBackupServer(
+                    name = server.displayName,
+                    apiUrl = apiUrl,
+                    trustSelfSigned = server.trustSelfSigned,
+                    certSha256 = server.certSha256,
+                    shareDomain = server.shareDomain,
+                    keys = keys,
+                )
+            }
+            out to skipped
+        }
+
+    /** Find a server already in the app by its Management API URL, if any. */
+    private suspend fun findServerIdByApiUrl(apiUrl: String): String? {
+        for (server in db.serverDao().getAll()) {
+            if (secureStore.getApiUrl(server.id) == apiUrl) return server.id
+        }
+        return null
+    }
+
+    data class RestoreReport(
+        val serversRestored: Int,
+        val keysCreated: Int,
+        val keysUpdated: Int,
+        val keysSkipped: Int,
+        val failedServers: Int,
+        val failedKeys: Int,
+    )
+
+    /**
+     * Restore a FULL (v2) backup (v1.0.3). For each backup server: reuse the
+     * matching server if it is already in the app (by API URL), otherwise add
+     * it. Then, per the RestorePlan, create missing keys WITH the backup's
+     * password (old links keep working), rename/re-limit keys that already
+     * exist under the same password, and sync local meta (expiry/credit/price)
+     * in all cases.
+     *
+     * Safety: after the first create on a server, the returned accessUrl's
+     * password is verified against the requested one. If the server ignored
+     * the password, the just-created key is deleted and the rest of that
+     * server's keys are counted failed (creating them with new passwords
+     * would silently break the old links).
+     */
+    suspend fun restoreFullBackup(servers: List<BackupCodec.FullBackupServer>): RestoreReport =
+        withContext(Dispatchers.IO) {
+            var serversRestored = 0
+            var keysCreated = 0
+            var keysUpdated = 0
+            var keysSkipped = 0
+            var failedServers = 0
+            var failedKeys = 0
+            for (s in servers) {
+                val serverId = findServerIdByApiUrl(s.apiUrl) ?: run {
+                    val result = addServer(
+                        rawInput = if (s.certSha256 != null) {
+                            JSONObject().put("apiUrl", s.apiUrl).put("certSha256", s.certSha256).toString()
+                        } else {
+                            s.apiUrl
+                        },
+                        trustSelfSigned = s.trustSelfSigned,
+                    )
+                    when (result) {
+                        is AddServerResult.Added -> {
+                            if (s.shareDomain != null) {
+                                updateServerSettings(result.serverId, shareDomain = s.shareDomain)
+                            }
+                            result.serverId
+                        }
+                        is AddServerResult.Failed -> {
+                            failedServers++
+                            null
+                        }
+                    }
+                } ?: continue
+                val entity = db.serverDao().getById(serverId) ?: continue
+                val apiUrl = secureStore.getApiUrl(serverId) ?: continue
+                val mode = trustModeFor(entity)
+                refreshServer(serverId)
+                val existing = db.keyDao().getForServer(serverId).map { k ->
+                    RestorePlan.ExistingKey(
+                        keyId = k.keyId,
+                        name = k.name,
+                        password = SsLink.parse(k.accessUrl)?.password,
+                        dataLimitBytes = k.dataLimitBytes,
+                    )
+                }
+                val plan = RestorePlan.plan(existing, s.keys)
+                var passwordHonored: Boolean? = null
+                for (action in plan) {
+                    when (action) {
+                        is RestorePlan.Action.Create -> {
+                            if (passwordHonored == false) {
+                                failedKeys++
+                                continue
+                            }
+                            try {
+                                val created = api.createKey(apiUrl, mode, action.backup.name, action.backup.password)
+                                val returnedPassword = SsLink.parse(created.accessUrl)?.password
+                                    ?: created.password
+                                if (passwordHonored == null) {
+                                    passwordHonored = returnedPassword == action.backup.password
+                                    if (!passwordHonored) {
+                                        // Server ignored the password: remove the
+                                        // wrong-password key and stop creating here.
+                                        runCatching { api.deleteKey(apiUrl, mode, created.id) }
+                                        failedKeys++
+                                        continue
+                                    }
+                                }
+                                if (action.backup.dataLimitBytes != null) {
+                                    runCatching {
+                                        api.setDataLimit(apiUrl, mode, created.id, action.backup.dataLimitBytes)
+                                    }
+                                }
+                                refreshServer(serverId)
+                                val key = db.keyDao().getForServer(serverId)
+                                    .firstOrNull { it.keyId == created.id }
+                                if (key != null) {
+                                    db.keyDao().upsert(
+                                        key.copy(
+                                            expiresAtEpochMs = action.backup.expiresAtEpochMs,
+                                            isCredit = action.backup.isCredit,
+                                            priceKs = action.backup.priceKs,
+                                            paidAtEpochMs = action.backup.paidAtEpochMs,
+                                        ),
+                                    )
+                                }
+                                keysCreated++
+                            } catch (e: Exception) {
+                                failedKeys++
+                            }
+                        }
+                        is RestorePlan.Action.Update -> {
+                            try {
+                                if (action.rename) api.renameKey(apiUrl, mode, action.keyId, action.backup.name)
+                                if (action.setLimit) {
+                                    if (action.backup.dataLimitBytes != null) {
+                                        api.setDataLimit(apiUrl, mode, action.keyId, action.backup.dataLimitBytes)
+                                    } else {
+                                        api.removeDataLimit(apiUrl, mode, action.keyId)
+                                    }
+                                }
+                                refreshServer(serverId)
+                                updateKeyMeta(
+                                    serverId, action.keyId,
+                                    isCredit = action.backup.isCredit,
+                                    priceKs = action.backup.priceKs,
+                                    paidAtEpochMs = action.backup.paidAtEpochMs,
+                                    expiresAtEpochMs = action.backup.expiresAtEpochMs,
+                                )
+                                keysUpdated++
+                            } catch (e: Exception) {
+                                failedKeys++
+                            }
+                        }
+                        is RestorePlan.Action.Skip -> {
+                            updateKeyMeta(
+                                serverId, action.keyId,
+                                isCredit = action.backup.isCredit,
+                                priceKs = action.backup.priceKs,
+                                paidAtEpochMs = action.backup.paidAtEpochMs,
+                                expiresAtEpochMs = action.backup.expiresAtEpochMs,
+                            )
+                            keysSkipped++
+                        }
+                    }
+                }
+                serversRestored++
+            }
+            RestoreReport(serversRestored, keysCreated, keysUpdated, keysSkipped, failedServers, failedKeys)
+        }
+
+    /** Build the legacy v1 backup payload (kept for the v1 export path). */
     suspend fun buildBackup(): List<BackupCodec.BackupServer> = withContext(Dispatchers.IO) {
         val out = mutableListOf<BackupCodec.BackupServer>()
         for (server in db.serverDao().getAll()) {

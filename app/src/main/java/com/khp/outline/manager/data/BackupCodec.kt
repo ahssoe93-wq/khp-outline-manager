@@ -4,22 +4,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Backup export/import (JSON). The file contains Management API URLs, which
- * are full admin credentials — the UI warns the user before export and the
- * README repeats the warning. Plaintext export is the v1 scope (per SPEC);
- * password-encrypted export is a planned follow-up.
+ * Backup format.
  *
- * Format:
- * {
- *   "version": 1,
- *   "servers": [
- *     { "name": "…", "apiUrl": "https://…", "trustSelfSigned": true,
- *       "certSha256": "…" | null, "shareDomain": "…" | null,
- *       "keys": [ { "id": "0", "expiresAtEpochMs": 123 | null } ] }
- *   ]
- * }
- * Only per-key *local* metadata (expiry) is backed up; key names/limits live
- * on the server and come back on refresh.
+ * v1 (1.0.2): servers + per-key local expiry only. Kept for import only —
+ * it cannot restore keys if a server dies (no passwords).
+ *
+ * v2 (1.0.3): FULL backup — every server + every key with its Shadowsocks
+ * password, data limit and local meta (expiry, credit, price, paid). Restore
+ * recreates keys with the SAME passwords, so old customer links keep working.
+ *
+ * WARNING: a v2 file contains Management API URLs AND every key password.
+ * Anyone holding the file has full control of the servers and keys. Keep it
+ * private; never share it.
  */
 object BackupCodec {
 
@@ -29,41 +25,87 @@ object BackupCodec {
         val trustSelfSigned: Boolean,
         val certSha256: String?,
         val shareDomain: String?,
-        val keyExpiries: Map<String, Long?>,
+        val keyExpiries: Map<String, Long?> = emptyMap(),
     )
 
-    fun export(servers: List<BackupServer>): String {
-        val root = JSONObject()
-        root.put("version", 1)
-        val arr = JSONArray()
-        for (s in servers) {
-            val o = JSONObject()
-            o.put("name", s.name)
-            o.put("apiUrl", s.apiUrl)
-            o.put("trustSelfSigned", s.trustSelfSigned)
-            if (s.certSha256 != null) o.put("certSha256", s.certSha256)
-            if (s.shareDomain != null) o.put("shareDomain", s.shareDomain)
-            val keys = JSONArray()
-            for ((id, expiry) in s.keyExpiries) {
-                val k = JSONObject()
-                k.put("id", id)
-                if (expiry != null) k.put("expiresAtEpochMs", expiry)
-                keys.put(k)
-            }
-            o.put("keys", keys)
-            arr.put(o)
-        }
-        root.put("servers", arr)
-        return root.toString(2)
+    /** v2: one key, fully restorable. Password must be non-blank. */
+    data class FullBackupKey(
+        val name: String,
+        val password: String,
+        val dataLimitBytes: Long?,
+        val expiresAtEpochMs: Long?,
+        val isCredit: Boolean,
+        val priceKs: Long?,
+        val paidAtEpochMs: Long?,
+    )
+
+    /** v2: one server with its keys. */
+    data class FullBackupServer(
+        val name: String,
+        val apiUrl: String,
+        val trustSelfSigned: Boolean,
+        val certSha256: String?,
+        val shareDomain: String?,
+        val keys: List<FullBackupKey>,
+    )
+
+    sealed interface BackupFile {
+        data class V1(val servers: List<BackupServer>) : BackupFile
+        data class V2(val servers: List<FullBackupServer>) : BackupFile
     }
 
-    /** Returns null when the text is not a backup we understand. */
-    fun import(text: String): List<BackupServer>? {
+    // ---------- v2 export ----------
+
+    fun exportFull(servers: List<FullBackupServer>): String {
+        val arr = JSONArray()
+        for (s in servers) {
+            val keysArr = JSONArray()
+            for (k in s.keys) {
+                keysArr.put(JSONObject().apply {
+                    put("name", k.name)
+                    put("password", k.password)
+                    if (k.dataLimitBytes != null) put("dataLimitBytes", k.dataLimitBytes)
+                    if (k.expiresAtEpochMs != null) put("expiresAtEpochMs", k.expiresAtEpochMs)
+                    put("isCredit", k.isCredit)
+                    if (k.priceKs != null) put("priceKs", k.priceKs)
+                    if (k.paidAtEpochMs != null) put("paidAtEpochMs", k.paidAtEpochMs)
+                })
+            }
+            arr.put(JSONObject().apply {
+                put("name", s.name)
+                put("apiUrl", s.apiUrl)
+                put("trustSelfSigned", s.trustSelfSigned)
+                if (s.certSha256 != null) put("certSha256", s.certSha256)
+                if (s.shareDomain != null) put("shareDomain", s.shareDomain)
+                put("keys", keysArr)
+            })
+        }
+        return JSONObject().apply {
+            put("version", 2)
+            put("servers", arr)
+        }.toString(2)
+    }
+
+    // ---------- import (v1 and v2) ----------
+
+    /** Parse a backup file. Returns null when the JSON is not a backup at all. */
+    fun import(text: String): BackupFile? {
+        val root = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            return null
+        }
+        return when (root.optInt("version", 0)) {
+            2 -> importV2(root)
+            1 -> importV1(root)
+            else -> null
+        }
+    }
+
+    private fun importV1(root: JSONObject): BackupFile? {
         return try {
-            val root = JSONObject(text)
-            if (root.optInt("version", 0) != 1) return null
-            val arr = root.optJSONArray("servers") ?: return emptyList()
-            val out = mutableListOf<BackupServer>()
+            val servers = mutableListOf<BackupServer>()
+            val arr = root.getJSONArray("servers")
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val apiUrl = o.optString("apiUrl", "").trim()
@@ -82,7 +124,7 @@ object BackupCodec {
                         }
                     }
                 }
-                out += BackupServer(
+                servers += BackupServer(
                     name = o.optString("name", ""),
                     apiUrl = apiUrl,
                     trustSelfSigned = o.optBoolean("trustSelfSigned", false),
@@ -91,7 +133,46 @@ object BackupCodec {
                     keyExpiries = expiries,
                 )
             }
-            out
+            BackupFile.V1(servers)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun importV2(root: JSONObject): BackupFile? {
+        return try {
+            val servers = mutableListOf<FullBackupServer>()
+            val arr = root.getJSONArray("servers")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val keys = mutableListOf<FullBackupKey>()
+                val keysArr = o.optJSONArray("keys") ?: JSONArray()
+                for (j in 0 until keysArr.length()) {
+                    val ko = keysArr.getJSONObject(j)
+                    val password = ko.optString("password", "")
+                    // A key without a password cannot be restored as-is; skip it
+                    // rather than silently creating a different link.
+                    if (password.isBlank()) continue
+                    keys += FullBackupKey(
+                        name = ko.getString("name"),
+                        password = password,
+                        dataLimitBytes = if (ko.isNull("dataLimitBytes")) null else ko.optLong("dataLimitBytes"),
+                        expiresAtEpochMs = if (ko.isNull("expiresAtEpochMs")) null else ko.optLong("expiresAtEpochMs"),
+                        isCredit = ko.optBoolean("isCredit", false),
+                        priceKs = if (ko.isNull("priceKs")) null else ko.optLong("priceKs"),
+                        paidAtEpochMs = if (ko.isNull("paidAtEpochMs")) null else ko.optLong("paidAtEpochMs"),
+                    )
+                }
+                servers += FullBackupServer(
+                    name = o.getString("name"),
+                    apiUrl = o.getString("apiUrl"),
+                    trustSelfSigned = o.getBoolean("trustSelfSigned"),
+                    certSha256 = if (o.has("certSha256")) o.optString("certSha256", null) else null,
+                    shareDomain = if (o.has("shareDomain")) o.optString("shareDomain", null) else null,
+                    keys = keys,
+                )
+            }
+            BackupFile.V2(servers)
         } catch (e: Exception) {
             null
         }

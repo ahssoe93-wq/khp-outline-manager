@@ -86,6 +86,44 @@ class OutlineApiTest {
         assertEquals("""{"name":"Key 4"}""", req.body.readUtf8())
     }
 
+    /** v1.0.3: restore recreates a key with the SAME password — the password
+     *  must travel in the POST body. */
+    @Test
+    fun createKeyWithPasswordSendsPasswordInBody() {
+        server.enqueue(
+            MockResponse().setResponseCode(201)
+                .setBody("""{"id":"5","name":"Alice","accessUrl":"ss://xyz@1.2.3.4:443/?outline=1#Alice","password":"old-password-1"}"""),
+        )
+        val created = runBlocking {
+            api.createKey(base, TrustMode.SystemTrust, "Alice", "old-password-1")
+        }
+        assertEquals("5", created.id)
+        assertEquals("old-password-1", created.password)
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/SECRET/access-keys", req.path)
+        // JSONObject key order is not guaranteed — compare as parsed JSON.
+        val sent = org.json.JSONObject(req.body.readUtf8())
+        assertEquals("Alice", sent.getString("name"))
+        assertEquals("old-password-1", sent.getString("password"))
+    }
+
+    /** v1.0.3: newer servers return the password in the list response. */
+    @Test
+    fun getKeysParsesPasswordField() {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"accessKeys":[
+                    {"id":"0","name":"Key 1","accessUrl":"ss://abc@1.2.3.4:443/?outline=1#Key%201","password":"pw-zero"},
+                    {"id":"1","name":"Key 2","accessUrl":"ss://def@1.2.3.4:443/?outline=1#Key%202"}
+                ]}""",
+            ),
+        )
+        val keys = runBlocking { api.getKeys(base, TrustMode.SystemTrust) }
+        assertEquals("pw-zero", keys[0].password)
+        assertNull(keys[1].password) // old server: no password field
+    }
+
     @Test
     fun renameKeySendsPut() {
         server.enqueue(MockResponse().setResponseCode(204))

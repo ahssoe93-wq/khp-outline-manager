@@ -8,6 +8,8 @@ import com.khp.outline.manager.api.ApiError
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.domain.KeyPreset
+import com.khp.outline.manager.domain.KeyPresets
 import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
@@ -22,7 +24,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class SortMode { Traffic, Name }
+enum class SortMode { Newest, Traffic, Name }
 
 data class ToastMsg(val resId: Int, val args: List<Any> = emptyList())
 
@@ -43,8 +45,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _sortMode = MutableStateFlow(SortMode.Traffic)
+    private val _sortMode = MutableStateFlow(SortMode.Newest)
     val sortMode: StateFlow<SortMode> = _sortMode.asStateFlow()
+
+    /** v1.0.3: whether the last refresh of the selected server reached it. */
+    private val _serverReachable = MutableStateFlow<Boolean?>(null)
+    val serverReachable: StateFlow<Boolean?> = _serverReachable.asStateFlow()
+
+    /** v1.0.3: user-editable key presets (1M/2M/3M defaults). */
+    private val _presets = MutableStateFlow(KeyPresets.load(app))
+    val presets: StateFlow<List<KeyPreset>> = _presets.asStateFlow()
+
+    fun updatePresets(presets: List<KeyPreset>) {
+        val valid = presets.filter { it.months > 0 && it.gb > 0 && it.priceKs >= 0 }
+        if (valid.isEmpty()) return
+        _presets.value = valid
+        KeyPresets.save(getApplication(), valid)
+    }
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
@@ -92,6 +109,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         rows = when (sort) {
+                            SortMode.Newest -> rows.sortedWith(
+                                compareByDescending<KeyRow> { it.keyId.toLongOrNull() ?: Long.MIN_VALUE }
+                                    .thenBy { it.displayName.lowercase() },
+                            )
                             SortMode.Traffic -> rows.sortedWith(
                                 compareByDescending<KeyRow> { it.trafficBytes ?: -1L }
                                     .thenBy { it.keyId.toLongOrNull() ?: Long.MAX_VALUE },
@@ -112,6 +133,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _selectedServerId.value = serverId
         _searchQuery.value = ""
         _lastCreatedKeyId.value = null
+        _serverReachable.value = null
         if (serverId != null) refreshServer(serverId)
     }
 
@@ -128,6 +150,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _isRefreshing.value = true
             val result = repo.refreshServer(serverId)
             _isRefreshing.value = false
+            _serverReachable.value = result.isSuccess
             if (result.isFailure) {
                 _toast.emit(ToastMsg(R.string.error_refresh))
             }
@@ -177,12 +200,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ApiError.Generic -> R.string.error_generic
     }
 
-    fun createKey() {
+    /**
+     * Create a key (v1.0.3). Plain create when all options are null; preset
+     * and custom creates pass gb / expiry / credit / price. One tap at a
+     * time — avoids duplicate names.
+     */
+    fun createKey(
+        gb: Long? = null,
+        expiresAtEpochMs: Long? = null,
+        isCredit: Boolean = false,
+        priceKs: Long? = null,
+    ) {
         val serverId = _selectedServerId.value ?: return
-        if (_isCreatingKey.value) return // one tap at a time — avoids duplicate names
+        if (_isCreatingKey.value) return
         viewModelScope.launch {
             _isCreatingKey.value = true
-            val newId = repo.createKey(serverId)
+            val newId = repo.createKey(serverId, gb, expiresAtEpochMs, isCredit, priceKs)
             _isCreatingKey.value = false
             if (newId != null) {
                 _lastCreatedKeyId.value = newId
@@ -194,10 +227,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Tap a preset: the key is issued immediately with that preset. */
+    fun createKeyWithPreset(preset: KeyPreset, isCredit: Boolean = false) {
+        createKey(
+            gb = preset.gb,
+            expiresAtEpochMs = preset.expiryEpochMs(),
+            isCredit = isCredit,
+            priceKs = preset.priceKs,
+        )
+    }
+
     fun renameKey(serverId: String, keyId: String, name: String) {
         viewModelScope.launch {
             if (!repo.renameKey(serverId, keyId, name)) _toast.emit(ToastMsg(R.string.error_rename))
         }
+    }
+
+    /** The Edit dialog's save: rename + limit on the server, meta locally. */
+    fun saveKeyEdit(
+        serverId: String,
+        row: KeyRow,
+        name: String,
+        gb: Long?,
+        expiresAtEpochMs: Long?,
+        priceKs: Long?,
+        isCredit: Boolean,
+        markPaid: Boolean,
+    ) {
+        viewModelScope.launch {
+            var ok = true
+            if (name != row.name && !repo.renameKey(serverId, row.keyId, name)) ok = false
+            val currentGb = row.dataLimitBytes?.let { it / 1_000_000_000L }
+            if (gb != currentGb && !repo.setDataLimit(serverId, row.keyId, gb)) ok = false
+            repo.updateKeyMeta(
+                serverId, row.keyId,
+                isCredit = isCredit,
+                priceKs = priceKs,
+                paidAtEpochMs = if (markPaid) System.currentTimeMillis() else row.paidAtEpochMs,
+                expiresAtEpochMs = expiresAtEpochMs,
+            )
+            if (!ok) _toast.emit(ToastMsg(R.string.error_generic))
+        }
+    }
+
+    /** Mark an unpaid credit key as paid — it counts as a sale from now on. */
+    fun markKeyPaid(serverId: String, keyId: String) {
+        viewModelScope.launch { repo.markKeyPaid(serverId, keyId) }
     }
 
     fun deleteKey(serverId: String, keyId: String) {
@@ -205,16 +280,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
             else _toast.emit(ToastMsg(R.string.error_delete))
         }
-    }
-
-    fun setDataLimit(serverId: String, keyId: String, gb: Long?) {
-        viewModelScope.launch {
-            if (!repo.setDataLimit(serverId, keyId, gb)) _toast.emit(ToastMsg(R.string.error_limit))
-        }
-    }
-
-    fun setExpiry(serverId: String, keyId: String, expiresAtEpochMs: Long?) {
-        viewModelScope.launch { repo.setExpiry(serverId, keyId, expiresAtEpochMs) }
     }
 
     fun updateServerSettings(
@@ -249,11 +314,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportBackup(uri: Uri) {
         viewModelScope.launch {
             try {
-                val json = BackupCodec.export(repo.buildBackup())
+                val (servers, skipped) = repo.buildFullBackup()
+                val json = BackupCodec.exportFull(servers)
                 getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                 }
-                _toast.emit(ToastMsg(R.string.backup_exported))
+                if (skipped > 0) {
+                    _toast.emit(ToastMsg(R.string.backup_exported_skipped, listOf(skipped)))
+                } else {
+                    _toast.emit(ToastMsg(R.string.backup_exported))
+                }
             } catch (e: Exception) {
                 _toast.emit(ToastMsg(R.string.backup_import_failed))
             }
@@ -269,13 +339,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _toast.emit(ToastMsg(R.string.backup_import_failed))
                     return@launch
                 }
-                val servers = BackupCodec.import(text) ?: run {
-                    _toast.emit(ToastMsg(R.string.backup_import_failed))
-                    return@launch
+                when (val file = BackupCodec.import(text)) {
+                    null -> _toast.emit(ToastMsg(R.string.backup_import_failed))
+                    is BackupCodec.BackupFile.V1 -> {
+                        val (added, failed) = repo.importBackup(file.servers)
+                        if (failed == 0) _toast.emit(ToastMsg(R.string.backup_imported, listOf(added)))
+                        else _toast.emit(ToastMsg(R.string.backup_import_partial, listOf(added, failed)))
+                    }
+                    is BackupCodec.BackupFile.V2 -> {
+                        val report = repo.restoreFullBackup(file.servers)
+                        _toast.emit(
+                            ToastMsg(
+                                R.string.backup_restored,
+                                listOf(report.keysCreated, report.keysUpdated, report.keysSkipped),
+                            ),
+                        )
+                        if (report.failedServers > 0 || report.failedKeys > 0) {
+                            _toast.emit(
+                                ToastMsg(
+                                    R.string.backup_restore_failed,
+                                    listOf(report.failedServers + report.failedKeys),
+                                ),
+                            )
+                        }
+                    }
                 }
-                val (added, failed) = repo.importBackup(servers)
-                if (failed == 0) _toast.emit(ToastMsg(R.string.backup_imported, listOf(added)))
-                else _toast.emit(ToastMsg(R.string.backup_import_partial, listOf(added, failed)))
             } catch (e: Exception) {
                 _toast.emit(ToastMsg(R.string.backup_import_failed))
             }

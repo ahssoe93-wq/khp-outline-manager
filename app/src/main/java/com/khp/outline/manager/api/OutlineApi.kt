@@ -126,6 +126,9 @@ class OutlineApi {
                 name = o.optString("name", ""),
                 accessUrl = o.optString("accessUrl", ""),
                 dataLimitBytes = if (!o.isNull("dataLimit")) limitObj?.optLong("bytes") else null,
+                // Newer servers return the password in the list; older ones do
+                // not — the password is always inside accessUrl as well.
+                password = o.optString("password", "").ifEmpty { null },
             )
         }
         return keys
@@ -148,11 +151,18 @@ class OutlineApi {
         }
     }
 
-    /** POST /access-keys — creates a key, optionally with a name in the body. */
+    /**
+     * POST /access-keys — creates a key, optionally with a name in the body.
+     * v1.0.3: [password] recreates a key with the SAME password (the official
+     * API accepts it — see brief §1.5). Used by full-key restore so old
+     * customer links keep working after a server dies. Null = server picks one.
+     */
     @Throws(IOException::class)
-    suspend fun createKey(apiUrl: String, mode: TrustMode, name: String?): RemoteKey {
-        val body = if (name.isNullOrBlank()) null else JSONObject().put("name", name)
-        val raw = request(apiUrl, mode, "POST", "/access-keys", body)
+    suspend fun createKey(apiUrl: String, mode: TrustMode, name: String?, password: String? = null): RemoteKey {
+        val body = JSONObject()
+        if (!name.isNullOrBlank()) body.put("name", name)
+        if (!password.isNullOrBlank()) body.put("password", password)
+        val raw = request(apiUrl, mode, "POST", "/access-keys", if (body.length() == 0) null else body)
             ?: throw IOException("Empty response from POST /access-keys")
         val o = JSONObject(raw)
         val limitObj = o.optJSONObject("dataLimit")
@@ -161,6 +171,7 @@ class OutlineApi {
             name = o.optString("name", ""),
             accessUrl = o.optString("accessUrl", ""),
             dataLimitBytes = if (o.has("dataLimit")) limitObj?.optLong("bytes") else null,
+            password = o.optString("password", "").ifEmpty { null },
         )
     }
 
@@ -206,6 +217,8 @@ data class RemoteKey(
     val name: String,
     val accessUrl: String,
     val dataLimitBytes: Long?,
+    /** Shadowsocks password (may be absent on old servers — see accessUrl). */
+    val password: String? = null,
 )
 
 /** The server answered 404 — in this API that means a wrong URL/secret. */

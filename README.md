@@ -6,8 +6,22 @@ one-tap key issuing.
 
 * **One-tap keys** — a single tap issues a key, auto-named `Key 1`, `Key 2`…
   No form to fill. Rename it later if you want.
-* **Key list** — slim rows: name + used GB, sorted by usage. Cached locally,
-  so the list shows instantly; refresh updates it.
+* **Preset keys (v1.0.3)** — tap a preset and the key is issued immediately:
+  1M 400GB 4,000 Ks / 2M 1000GB 7,000 Ks / 3M 1500GB 10,000 Ks.
+  Presets are user-editable in Settings → Key presets. Custom GB, custom
+  expiry date (dd/mm/yyyy) + time, and custom price are in the same dialog.
+* **Credit keys (v1.0.3)** — mark a buyer as Credit when issuing (or in
+  Edit); credit keys are excluded from the sales total until marked Paid.
+* **Key list (v1.0.3)** — KHP-style cards with a lime left bar: name, usage,
+  usage bar, "No GB limit • No expiry" line, price, and inline
+  Copy / Share / QR / Edit pills. Tap a key to edit; long-press for
+  Copy / Edit / Delete. Sort: Newest (default) / Usage / Name.
+* **Side drawer (v1.0.3)** — hamburger menu: server list (selected server
+  is a green pill with ✓), Add server, All servers, About.
+* **Dark / Light mode (v1.0.3)** — toggle in Settings → Appearance
+  (dark navy + lime by default).
+* **Sales summary (v1.0.3)** — under the search bar: paid sales total and
+  pending credit total for the open server.
 * **Refresh button** — visible in the top bar, with a spinner while it works.
 * **Per-key GB limit** — uses the API's data limit (presets 50–1500 GB).
 * **Per-key expiry date** — tracked in the app (the Outline API has no
@@ -16,11 +30,14 @@ one-tap key issuing.
   `ss://` link uses the domain as host instead of the raw IP, so keys keep
   working when the server IP changes.
 * **Search** — by name, or paste a whole `ss://` key link to find its key.
-* **Key actions** — bottom sheet: Copy link, Share, QR code, Rename,
-  Set GB limit, Set expiry, Delete.
-* **Backup / restore** — export/import the server list as a JSON file.
-  ⚠️ The file contains your Management API URLs (full admin credentials) —
-  keep it private and never share it.
+* **Key actions** — inline pills (Copy, Share, QR, Edit) plus a long-press
+  menu (Copy / Edit / Delete).
+* **Full backup / restore (v1.0.3)** — export/import servers AND every key
+  with its password, data limit, expiry, credit and price. Restore recreates
+  keys with the SAME passwords, so old customer links keep working if a
+  server dies. ⚠️ The file contains your Management API URLs AND every key
+  password (full control of servers and keys) — keep it private and never
+  share it. Old v1 backup files (servers + expiries only) still import.
 * **Burmese first, English second** — in-app language switcher.
 * **Dark theme + lime accent** — everywhere, no exceptions.
 

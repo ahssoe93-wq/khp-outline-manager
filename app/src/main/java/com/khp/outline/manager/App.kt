@@ -6,6 +6,7 @@ import androidx.core.os.LocaleListCompat
 import androidx.room.Room
 import com.khp.outline.manager.api.OutlineApi
 import com.khp.outline.manager.data.AppDatabase
+import com.khp.outline.manager.data.MIGRATION_1_2
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.repository.OutlineRepository
 
@@ -16,6 +17,7 @@ class App : Application() {
 
     val db: AppDatabase by lazy {
         Room.databaseBuilder(this, AppDatabase::class.java, "khp-outline-manager.db")
+            .addMigrations(MIGRATION_1_2)
             .fallbackToDestructiveMigration()
             .build()
     }
@@ -43,6 +45,16 @@ class App : Application() {
             app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
                 .edit().putString("language", tag).apply()
             AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
+        }
+
+        /** v1.0.3: dark mode preference (default dark). */
+        fun isDarkMode(app: Application): Boolean =
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .getBoolean("dark_mode", true)
+
+        fun setDarkMode(app: Application, dark: Boolean) {
+            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
+                .edit().putBoolean("dark_mode", dark).apply()
         }
     }
 }

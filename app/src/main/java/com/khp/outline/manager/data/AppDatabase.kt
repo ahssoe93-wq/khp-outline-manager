@@ -8,7 +8,18 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Database
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
+
+/** v1.0.3: credit / price / paid columns on keys. Additive only. */
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE keys ADD COLUMN isCredit INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE keys ADD COLUMN priceKs INTEGER")
+        db.execSQL("ALTER TABLE keys ADD COLUMN paidAtEpochMs INTEGER")
+    }
+}
 
 /**
  * A server the user manages. The Management API URL itself is the admin
@@ -37,6 +48,12 @@ data class KeyEntity(
     val dataLimitBytes: Long?,
     /** App-side expiry (the Outline API has no expiry concept). Null = none. */
     val expiresAtEpochMs: Long?,
+    /** v1.0.3: credit sale — true until the customer pays. */
+    val isCredit: Boolean = false,
+    /** v1.0.3: agreed price in Ks (null = no price recorded). */
+    val priceKs: Long? = null,
+    /** v1.0.3: when a credit key was paid (null = unpaid). */
+    val paidAtEpochMs: Long? = null,
     val updatedAt: Long,
 )
 
@@ -88,7 +105,7 @@ interface KeyDao {
     suspend fun deleteKey(serverId: String, keyId: String)
 }
 
-@Database(entities = [ServerEntity::class, KeyEntity::class], version = 1, exportSchema = false)
+@Database(entities = [ServerEntity::class, KeyEntity::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun serverDao(): ServerDao
     abstract fun keyDao(): KeyDao

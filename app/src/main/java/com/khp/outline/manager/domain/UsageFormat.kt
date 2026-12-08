@@ -24,4 +24,7 @@ object UsageFormat {
     fun gbToBytes(gb: Long): Long = gb * 1_000_000_000L
 
     fun bytesToGb(bytes: Long): Double = bytes / 1_000_000_000.0
+
+    /** "4000" -> "4,000" (thousands separator, for Ks amounts). */
+    fun formatKs(ks: Long): String = String.format(Locale.US, "%,d", ks)
 }

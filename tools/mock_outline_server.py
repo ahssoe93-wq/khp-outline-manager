@@ -34,23 +34,26 @@ next_id = [0]
 traffic = {}
 
 
-def ss_url(key_id, name):
+def ss_url(key_id, name, password=None):
     method = "chacha20-ietf-poly1305"
-    password = "test-password-%s" % key_id
+    if password is None:
+        password = "test-password-%s" % key_id
     userinfo = base64.urlsafe_b64encode(
         ("%s:%s" % (method, password)).encode()).decode().rstrip("=")
     tag = name.replace(" ", "%20")
     return "ss://%s@127.0.0.1:8388/?outline=1#%s" % (userinfo, tag)
 
 
-def make_key(key_id, name):
+def make_key(key_id, name, password=None):
+    if password is None:
+        password = "test-password-%s" % key_id
     return {
         "id": str(key_id),
         "name": name,
-        "password": "test-password-%s" % key_id,
+        "password": password,
         "port": 8388,
         "method": "chacha20-ietf-poly1305",
-        "accessUrl": ss_url(key_id, name),
+        "accessUrl": ss_url(key_id, name, password),
     }
 
 
@@ -121,7 +124,10 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             kid = next_id[0]
             next_id[0] += 1
-            key = make_key(kid, body.get("name", ""))
+            # v1.0.3: honour a requested password (like the real API) so
+            # restore-with-the-same-password can be tested end to end.
+            password = body.get("password") or None
+            key = make_key(kid, body.get("name", ""), password)
             if isinstance(body.get("limit"), dict):
                 key["dataLimit"] = {"bytes": body["limit"]["bytes"]}
             keys[str(kid)] = key
@@ -141,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "message": "Access key not found"})
                 return
             key["name"] = self._read_json().get("name", key["name"])
-            key["accessUrl"] = ss_url(parts[1], key["name"])
+            key["accessUrl"] = ss_url(parts[1], key["name"], key["password"])
             self._send(204)
         elif len(parts) == 3 and parts[0] == "access-keys" and parts[2] == "data-limit":
             key = keys.get(parts[1])

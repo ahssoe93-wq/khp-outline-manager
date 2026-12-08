@@ -13,7 +13,15 @@
     <string name="search_label">ရှာရန်</string>
     <string name="settings">ဆက်တင်များ</string>
     <string name="about">အကြောင်း</string>
-    <string name="about_text">KHP Outline Manager v1.0.2 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="about_text">KHP Outline Manager v1.0.3 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="all_servers">ဆာဗာအားလုံး</string>
+    <string name="appearance">အမြင်ပုံစံ</string>
+    <string name="dark_mode">အမှောင်ပုံစံ</string>
+    <string name="light_mode">အလင်းပုံစံ</string>
+    <string name="online">အွန်လိုင်း</string>
+    <string name="offline">အော့ဖ်လိုင်း</string>
+    <string name="sort">စီရန်:</string>
+    <string name="sort_newest">အသစ်ဆုံး</string>
 
     <string name="add_server_title">ဆာဗာထည့်ရန်</string>
     <string name="add_server_hint">Management API URL ကို ကပ်ပါ၊ ဥပမာ https://1.2.3.4:8443/SECRET — သို့မဟုတ် installer JSON {\"apiUrl\": …, \"certSha256\": …} ကို ကပ်ပါ</string>
@@ -40,6 +48,35 @@
     <string name="delete_key_confirm">ဒီသော့ကို ဖျက်မှာလား။ သုံးနေတဲ့ ဝယ်သူတွေ ဆက်သုံးလို့ ရတော့မှာ မဟုတ်ပါ။ ပြန်ပြင်၍ မရပါ။</string>
     <string name="delete_server">ဆာဗာဖျက်ရန်</string>
     <string name="delete_server_confirm">ဒီဆာဗာကို အက်(ပ်)ထဲက ဖယ်မှာလား။ သော့တွေက ဆာဗာပေါ်မှာ ဆက်ရှိမှာပါ။</string>
+
+    <string name="add_key_title">သော့အသစ်ထုတ်ရန်</string>
+    <string name="preset">အစီအစဉ်</string>
+    <string name="custom">စိတ်ကြိုက်</string>
+    <string name="edit_presets">အစီအစဉ်များ ပြင်ရန်</string>
+    <string name="key_presets">သော့ အစီအစဉ်များ</string>
+    <string name="preset_months">လ</string>
+    <string name="preset_gb">GB</string>
+    <string name="preset_price">စျေး (Ks)</string>
+    <string name="custom_expiry_date">စိတ်ကြိုက် သက်တမ်းကုန်ရက်</string>
+    <string name="custom_expiry_time">စိတ်ကြိုက် သက်တမ်းကုန်ချိန်</string>
+    <string name="custom_price">စိတ်ကြိုက် စျေး</string>
+    <string name="credit">အကြွေး — ဝယ်သူက နောက်မှ ပေးမည်</string>
+    <string name="credit_hint">ငွေမပေးမချင်း ရောင်းရငွေ အဖြစ် မတွက်ပါ။</string>
+    <string name="create_key">သော့ထုတ်ရန်</string>
+    <string name="credit_badge">အကြွေး</string>
+    <string name="paid">ပေးပြီးပါပြီ</string>
+    <string name="mark_paid">ငွေရပြီဟု သတ်မှတ်ရန်</string>
+    <string name="sales_summary">ရောင်းရ: %1$s Ks (သော့ %2$d ခု)</string>
+    <string name="credit_pending">အကြွေး ကျန်: %1$s Ks (သော့ %2$d ခု)</string>
+    <string name="no_gb_limit">GB ကန့်သတ်ချက် မရှိ</string>
+    <string name="price_ks">%1$s Ks</string>
+    <string name="edit_key">သော့ပြင်ရန်</string>
+    <string name="key_price">စျေး (Ks)</string>
+    <string name="edit">ပြင်ရန်</string>
+    <string name="invalid_date">ရက်စွဲကို dd/mm/yyyy ပုံစံ ရိုက်ပါ။</string>
+    <string name="invalid_gb">GB ကို မှန်ကန်စွာ ရိုက်ပါ။</string>
+    <string name="invalid_price">စျေးကို မှန်ကန်စွာ ရိုက်ပါ။</string>
+    <string name="invalid_preset">အစီအစဉ် တန်ဖိုးများကို စစ်ပါ — လနှင့် GB က ၀ ထက် ကြီးရမည်၊ စျေးက ၀ သို့မဟုတ် ပိုရမည်။</string>
 
     <string name="set_gb_limit">GB ကန့်သတ်ချက် သတ်မှတ်ရန်</string>
     <string name="gb_limit">GB ကန့်သတ်ချက်</string>
@@ -95,10 +132,13 @@
 
     <string name="backup">အရန်သိမ်းခြင်းနှင့် ပြန်ယူခြင်း</string>
     <string name="backup_title">အရန်သိမ်းခြင်းနှင့် ပြန်ယူခြင်း</string>
-    <string name="backup_export">အရန်ဖိုင် ထုတ်ရန် (JSON)</string>
-    <string name="backup_import">အရန်ဖိုင် ပြန်သွင်းရန် (JSON)</string>
-    <string name="backup_warning">သတိပြုရန်- အရန်ဖိုင်ထဲမှာ Management API URL များ ပါပါတယ် — ဖိုင်ရတဲ့သူဟာ ဆာဗာကို အပြည့်အဝ ထိန်းချုပ်နိုင်ပါတယ်။ လျှို့ဝှက်ထားပါ၊ ဘယ်သူ့ကိုမှ မမျှဝေပါနဲ့။</string>
+    <string name="backup_export">အရန်ဖိုင် အပြည့်အစုံ ထုတ်ရန် (JSON)</string>
+    <string name="backup_import">အရန်ဖိုင် အပြည့်အစုံ ပြန်သွင်းရန် (JSON)</string>
+    <string name="backup_warning">သတိပြုရန်- အရန်ဖိုင် အပြည့်အစုံထဲမှာ Management API URL များနှင့် သော့ password များ အားလုံး ပါပါတယ် — ဖိုင်ရတဲ့သူဟာ ဆာဗာရော သော့တွေပါ အပြည့်အဝ ထိန်းချုပ်နိုင်ပါတယ်။ လျှို့ဝှက်ထားပါ၊ ဘယ်သူ့ကိုမှ မမျှဝေပါနဲ့။</string>
     <string name="backup_exported">အရန်ဖိုင် ထုတ်ပြီးပါပြီ</string>
+    <string name="backup_exported_skipped">အရန်ဖိုင် ထုတ်ပြီးပါပြီ (သော့ %1$d ခု ကျော်သွားပါတယ် — password မတွေ့ပါ)</string>
+    <string name="backup_restored">ပြန်ယူပြီးပါပြီ: သော့ %1$d ခု အသစ်ဖန်တီး၊ %2$d ခု ပြင်ဆင်၊ %3$d ခု ရှိနှင့်ပြီးသား</string>
+    <string name="backup_restore_failed">သော့/ဆာဗာ %1$d ခု ပြန်ယူ၍ မရပါ</string>
     <string name="backup_imported">အရန်ဖိုင် ပြန်သွင်းပြီးပါပြီ: ဆာဗာ %1$d ခု ထည့်ပြီးပါပြီ</string>
     <string name="backup_import_failed">အဲဒီအရန်ဖိုင်ကို ဖတ်၍ မရပါ။</string>
     <string name="backup_import_partial">ဆာဗာ %1$d ခု သွင်းပြီးပါပြီ၊ %2$d ခု မအောင်ပါ (ဆာဗာ ဆက်သွယ်၍ မရခြင်း သို့မဟုတ် URL မှားနေခြင်း)။</string>
