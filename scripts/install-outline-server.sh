@@ -14,7 +14,13 @@
 # Usage (on a FRESH Ubuntu 22.04/24.04 VPS, as root or with sudo):
 #   curl -sS https://raw.githubusercontent.com/ahssoe93-wq/khp-outline-manager/main/scripts/install-outline-server.sh | sudo bash
 #   — or download it first, read it, then run:  sudo bash install-outline-server.sh
-#   — or skip the prompt:  curl -sS <url> | DOMAIN=sg.example.com sudo -E bash
+#   — or skip the prompts:  curl -sS <url> | DOMAIN=sg.example.com API_PORT=9443 KEYS_PORT=8388 sudo -E bash
+#
+# The script ASKS for the ports during the install (Management API port,
+# default 8443; Keys port, default 8388 — press Enter to accept). It checks
+# each port first: if a port is already in use on this server (e.g. Xray
+# holding 8443), it says so and asks for another one instead of installing
+# and getting stuck. Env vars (DOMAIN, API_PORT, KEYS_PORT) skip the prompts.
 #
 # The Management API URL printed at the end is a full admin credential.
 # It is printed ONCE for you to paste into the app. Do not post it anywhere.
@@ -23,8 +29,56 @@
 # Outline installer (github.com/Jigsaw-Code/outline-server).
 set -euo pipefail
 
-API_PORT="${API_PORT:-8443}"
-KEYS_PORT="${KEYS_PORT:-8388}"
+# Ports are asked in main() (with defaults 8443 / 8388). Env vars
+# API_PORT / KEYS_PORT skip the prompt when set.
+
+port_in_use() {
+    # True when something already listens on localhost:$1.
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+ask_port() {
+    # Ask for a port, or take it from the environment.
+    #   $1 = env var name, $2 = label, $3 = default, $4 = port it must differ from
+    local var_name="$1" label="$2" def="$3" forbidden="${4:-}" val cur
+    val="${!var_name:-}"
+    if [ -n "$val" ]; then
+        if [ -n "$forbidden" ] && [ "$val" = "$forbidden" ]; then
+            echo "ERROR: $label port ($val) must differ from the other port ($forbidden)." >&2
+            exit 1
+        fi
+        echo "Using $label port from environment: $val" >&2
+        printf '%s' "$val"
+        return
+    fi
+    while true; do
+        if [ -t 0 ]; then
+            read -rp "$label port [$def]: " cur
+        elif [ -r /dev/tty ]; then
+            read -rp "$label port [$def]: " cur < /dev/tty
+        else
+            cur="$def"
+        fi
+        cur="${cur:-$def}"
+        case "$cur" in
+            *[!0-9]*)
+                echo "Enter a number (1-65535)." >&2; continue ;;
+        esac
+        if [ "$cur" -lt 1 ] || [ "$cur" -gt 65535 ]; then
+            echo "Port must be between 1 and 65535." >&2; continue
+        fi
+        if [ -n "$forbidden" ] && [ "$cur" = "$forbidden" ]; then
+            echo "That port is already the other port — pick a different one." >&2
+            continue
+        fi
+        if port_in_use "$cur"; then
+            echo "Port $cur is already in use on this server — pick another one." >&2
+            continue
+        fi
+        printf '%s' "$cur"
+        return
+    done
+}
 
 need_root() {
     if [ "$(id -u)" -ne 0 ]; then
@@ -111,6 +165,13 @@ main() {
         exit 1
     fi
     echo "DNS OK: $DOMAIN -> $MY_IP"
+    echo
+
+    # Ports: ask now (Enter = default). A port already in use is rejected
+    # here, before anything is installed — e.g. Xray holding 8443.
+    API_PORT="$(ask_port API_PORT "Management API" 8443)"
+    KEYS_PORT="$(ask_port KEYS_PORT "Keys" 8388 "$API_PORT")"
+    echo "Ports: Management API $API_PORT, Keys $KEYS_PORT"
     echo
 
     install_docker
