@@ -217,4 +217,40 @@
     <string name="select_date">ရက်စွဲ ရွေးပါ</string>
     <string name="ok">OK</string>
     <string name="renewal_plan">သက်တမ်းတိုးမည့် အစီအစဉ်</string>
+
+    <!-- v1.0.8 -->
+    <string name="change_server">ဆာဗာ ပြောင်းရန်</string>
+    <string name="move">ရွှေ့ရန်</string>
+    <string name="current">လက်ရှိ</string>
+    <string name="moved_from">%1$s မှ ရွှေ့ပြီး</string>
+    <string name="move_remaining">လက်ကျန်: %1$s</string>
+    <string name="move_remaining_exp">လက်ကျန်: %1$s • Exp %2$s</string>
+    <string name="key_moved">သော့ကို %1$s သို့ ရွှေ့ပြီးပါပြီ</string>
+    <string name="error_move_failed">သော့ကို ရွှေ့၍ မရပါ။ မူရင်းသော့ကို မဖျက်ထားပါ။</string>
+    <string name="error_move_exists">ထိုဆာဗာတွင် ထိုအမည်ရှိသော သော့ ရှိနေပါပြီ။</string>
+    <string name="error_move_both_servers">သော့ ရွှေ့ပြီးပါပြီ၊ သို့သော် မူရင်းသော့ကို ဖျက်၍ မရပါ — သော့သည် ဆာဗာ နှစ်ခုလုံးတွင် ရှိနေပါပြီ။</string>
+
+    <!-- v1.0.8: create one key on several servers at once -->
+    <string name="multi_server_suffix_hint">နာမည်တွင် %1$s ကို အလိုအလျောက် ထည့်ပေးမည်</string>
+    <plurals name="will_create_keys">
+        <item quantity="one">သော့ 1 ခု ဖန်တီးမည်</item>
+        <item quantity="other">သော့ %1$d ခု ဖန်တီးမည်</item>
+    </plurals>
+    <string name="multi_created">ဖန်တီးပြီးပါပြီ</string>
+    <string name="multi_already_exists">ရှိနေပါပြီ</string>
+    <string name="multi_failed">မအောင်ပါ</string>
+    <string name="retry">ပြန်ကြိုးစားရန်</string>
+    <string name="error_no_server_ticked">ဆာဗာ အနည်းဆုံး တစ်ခုကို ရွေးပါ</string>
+
+    <!-- v1.0.8: in-app update -->
+    <string name="update_title">အက်ပ် အပ်ဒိတ်</string>
+    <string name="update_check">အပ်ဒိတ် စစ်ဆေးရန်</string>
+    <string name="update_available">ဗားရှင်းအသစ် %1$s ရပါပြီ</string>
+    <string name="update_latest">နောက်ဆုံးဗားရှင်း သုံးနေပါပြီ</string>
+    <string name="update_offline">အင်တာနက် ချိတ်ဆက်မှု မရှိပါ</string>
+    <string name="update_downloading">ဒေါင်းလုဒ် လုပ်နေပါတယ်…</string>
+    <string name="update_update">အပ်ဒိတ်</string>
+    <string name="update_later">နောက်မှ</string>
+    <string name="update_download_failed">ဒေါင်းလုဒ် မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။</string>
+    <string name="update_check_failed">အပ်ဒိတ် စစ်ဆေး၍ မရပါ။ ထပ်ကြိုးစားပါ။</string>
 </resources>

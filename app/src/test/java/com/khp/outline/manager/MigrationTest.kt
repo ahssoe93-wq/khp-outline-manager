@@ -10,6 +10,7 @@ import androidx.sqlite.db.SupportSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteStatement
 import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.MIGRATION_2_3
+import com.khp.outline.manager.data.MIGRATION_3_4
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -147,5 +148,21 @@ class MigrationTest {
                 "`paidAtEpochMs` INTEGER, `dontCount` INTEGER NOT NULL)",
             recording.sql[5],
         )
+    }
+
+    // ---------- v1.0.8: migration 3 -> 4 (movedFromServer) ----------
+
+    @Test
+    fun migrationIs3To4() {
+        assertEquals(3, MIGRATION_3_4.startVersion)
+        assertEquals(4, MIGRATION_3_4.endVersion)
+    }
+
+    @Test
+    fun migration3To4AddsMovedFromServerOnly() {
+        val recording = RecordingDb()
+        MIGRATION_3_4.migrate(recording)
+        assertEquals(1, recording.sql.size)
+        assertEquals("ALTER TABLE keys ADD COLUMN movedFromServer TEXT", recording.sql[0])
     }
 }

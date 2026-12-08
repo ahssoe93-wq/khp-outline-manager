@@ -1,7 +1,13 @@
 package com.khp.outline.manager
 
 import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.khp.outline.manager.api.ApiError
@@ -10,10 +16,13 @@ import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.data.UpdateChecker
 import com.khp.outline.manager.data.loadAutoBackupSettings
+import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.KeyPresets
+import com.khp.outline.manager.domain.ServerCreateResult
 import com.khp.outline.manager.domain.SharedPrefsUsageSnapshotStore
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageAlert
@@ -22,6 +31,7 @@ import com.khp.outline.manager.domain.checkAndRecordAlerts
 import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
+import com.khp.outline.manager.repository.OutlineRepository.MoveResult
 import com.khp.outline.manager.worker.sendServerBackup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -98,6 +108,22 @@ private data class KeysState(
 
 data class ToastMsg(val resId: Int, val args: List<Any> = emptyList())
 
+/** v1.0.8: the outcome of one update check. */
+sealed interface UpdateCheckResult {
+    data class Available(val release: AppUpdate.ReleaseInfo) : UpdateCheckResult
+    data object UpToDate : UpdateCheckResult
+    data object Offline : UpdateCheckResult
+    data object Failed : UpdateCheckResult
+}
+
+/** v1.0.8: APK download state for the update dialog. Progress is 0..1, or null when the total is unknown. */
+sealed interface UpdateDownloadState {
+    data object Idle : UpdateDownloadState
+    data class Downloading(val progress: Float?) : UpdateDownloadState
+    data class Downloaded(val file: java.io.File) : UpdateDownloadState
+    data object Failed : UpdateDownloadState
+}
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repo: OutlineRepository = (app as App).repository
@@ -151,6 +177,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _isCreatingKey = MutableStateFlow(false)
     val isCreatingKey: StateFlow<Boolean> = _isCreatingKey.asStateFlow()
+
+    /** v1.0.8: one move at a time (same guard shape as [_isCreatingKey]). */
+    private val _isMovingKey = MutableStateFlow(false)
+    val isMovingKey: StateFlow<Boolean> = _isMovingKey.asStateFlow()
 
     private val _lastCreatedKeyId = MutableStateFlow<String?>(null)
     val lastCreatedKeyId: StateFlow<String?> = _lastCreatedKeyId.asStateFlow()
@@ -419,6 +449,84 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /**
+     * v1.0.8: create ONE key on several servers at once. The base name is
+     * suffixed per server by the repository ("KHP-VPN2" -> "KHP-VPN2-SG"
+     * on SG-FREE); the same GB / expiry / credit / price / flags apply to
+     * every server. Each server is attempted INDEPENDENTLY: a failure on
+     * one never stops the others, and [onResult] reports exactly which
+     * server got the key, which already had it, and which failed. One
+     * multi-create at a time (same guard as [createKey]).
+     *
+     * A sale is recorded per server by the existing repository rule (one
+     * sale per created key when it counts as a sale); a server that
+     * already had the key records nothing. Today's sales are reloaded
+     * when the selected server is among the attempted ones.
+     */
+    fun createKeyOnServers(
+        serverIds: List<String>,
+        gb: Long? = null,
+        expiresAtEpochMs: Long? = null,
+        isCredit: Boolean = false,
+        priceKs: Long? = null,
+        baseName: String,
+        termMonths: Int? = null,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        onResult: ((List<ServerCreateResult>) -> Unit)? = null,
+    ) {
+        if (_isCreatingKey.value) return
+        if (serverIds.isEmpty()) return
+        viewModelScope.launch {
+            _isCreatingKey.value = true
+            val results = repo.createKeyOnServers(
+                serverIds, gb, expiresAtEpochMs, isCredit, priceKs, baseName,
+                termMonths = termMonths, dontCount = dontCount,
+                isTelegram = isTelegram, isViber = isViber,
+            )
+            _isCreatingKey.value = false
+            val selected = _selectedServerId.value
+            if (selected != null && results.any { it.serverId == selected }) {
+                loadSalesToday(selected)
+            }
+            onResult?.invoke(results)
+        }
+    }
+
+    /**
+     * v1.0.8: the preset variant of [createKeyOnServers] — the same preset
+     * on every ticked server, expiry by the preset night-12 rule
+     * ([ExpiryInput.presetExpiryEpochMs]), exactly as [createKeyWithPreset].
+     */
+    fun createKeyOnServersWithPreset(
+        preset: KeyPreset,
+        serverIds: List<String>,
+        isCredit: Boolean = false,
+        baseName: String,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        onResult: ((List<ServerCreateResult>) -> Unit)? = null,
+    ) {
+        createKeyOnServers(
+            serverIds = serverIds,
+            gb = preset.gb,
+            expiresAtEpochMs = ExpiryInput.presetExpiryEpochMs(preset.months),
+            isCredit = isCredit,
+            priceKs = preset.priceKs,
+            baseName = baseName,
+            termMonths = preset.months,
+            dontCount = dontCount,
+            isTelegram = isTelegram,
+            isViber = isViber,
+            onResult = onResult,
+        )
+    }
+
+    /** v1.0.8: the display row for a key just created (or already existing) — for Create & Copy. */
+    suspend fun keyRowFor(serverId: String, keyId: String): KeyRow? = repo.getKeyRow(serverId, keyId)
+
     fun renameKey(serverId: String, keyId: String, name: String) {
         viewModelScope.launch {
             if (!repo.renameKey(serverId, keyId, name)) _toast.emit(ToastMsg(R.string.error_rename))
@@ -539,6 +647,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
             else _toast.emit(ToastMsg(R.string.error_delete))
+        }
+    }
+
+    /**
+     * v1.0.8: move a key to another server. One move at a time. On
+     * success the list switches to the TARGET server (the key lives there
+     * now). A failed create leaves the original untouched; a failed delete
+     * means the key is on BOTH servers — the toast says so, and the user
+     * can delete the old copy by hand. [onDone] runs for every outcome so
+     * the picker can close.
+     */
+    fun moveKey(
+        serverId: String,
+        keyId: String,
+        targetServerId: String,
+        onDone: (MoveResult) -> Unit,
+    ) {
+        if (_isMovingKey.value) return
+        viewModelScope.launch {
+            _isMovingKey.value = true
+            val result = repo.moveKey(serverId, keyId, targetServerId)
+            _isMovingKey.value = false
+            when (result) {
+                is MoveResult.Success -> {
+                    val target = repo.getServerEntity(targetServerId)
+                    refreshServer(targetServerId)
+                    refreshServer(serverId)
+                    _selectedServerId.value = targetServerId
+                    loadSalesToday(targetServerId)
+                    _toast.emit(
+                        ToastMsg(
+                            R.string.key_moved,
+                            listOf(target?.displayName?.ifBlank { target.serverName } ?: ""),
+                        ),
+                    )
+                }
+                is MoveResult.CreateFailed -> {
+                    val res = when (result.reason) {
+                        OutlineRepository.MoveFailure.NameExists -> R.string.error_move_exists
+                        else -> R.string.error_move_failed
+                    }
+                    _toast.emit(ToastMsg(res))
+                }
+                is MoveResult.DeleteFailed -> {
+                    _toast.emit(ToastMsg(R.string.error_move_both_servers))
+                }
+            }
+            onDone(result)
         }
     }
 
@@ -768,5 +924,114 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _toast.emit(ToastMsg(R.string.auto_backup_failed))
             }
         }
+    }
+
+    // ------------------------------------------------------- in-app update ---
+
+    /** v1.0.8: APK download state, observed by the update dialog. */
+    private val _updateDownloadState = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
+    val updateDownloadState: StateFlow<UpdateDownloadState> = _updateDownloadState.asStateFlow()
+
+    /**
+     * v1.0.8: check GitHub for a newer release. The automatic check runs
+     * at most ONCE A DAY (last-check epoch in SharedPreferences); a manual
+     * check ignores the throttle and refreshes the last-check time too.
+     * Offline: no-op — silent for automatic checks, [UpdateCheckResult.Offline]
+     * for manual ones (manual checks may speak; automatic ones never do).
+     * [onResult] runs on the main thread. The installed version comes from
+     * PackageManager, never BuildConfig.
+     */
+    fun checkForUpdate(manual: Boolean, onResult: (UpdateCheckResult) -> Unit) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            if (!manual) {
+                val last = App.getLastUpdateCheck(app)
+                if (last > 0 && System.currentTimeMillis() - last < DAY_MS) return@launch
+            }
+            if (!isOnline(app)) {
+                if (manual) onResult(UpdateCheckResult.Offline)
+                return@launch
+            }
+            val release = withContext(Dispatchers.IO) { UpdateChecker().fetchLatest() }
+            App.setLastUpdateCheck(app, System.currentTimeMillis())
+            if (release == null) {
+                if (manual) onResult(UpdateCheckResult.Failed)
+                return@launch
+            }
+            val installed = installedVersion(app)
+            if (installed == null) {
+                if (manual) onResult(UpdateCheckResult.Failed)
+                return@launch
+            }
+            if (AppUpdate.isUpdateAvailable(installed.first, installed.second, release)) {
+                onResult(UpdateCheckResult.Available(release))
+            } else if (manual) {
+                onResult(UpdateCheckResult.UpToDate)
+            }
+        }
+    }
+
+    /**
+     * v1.0.8: download the release APK to cacheDir/update/. The Activity
+     * observes [updateDownloadState] and fires the system install prompt
+     * when it becomes [UpdateDownloadState.Downloaded] — the ViewModel
+     * never starts an activity itself.
+     */
+    fun downloadUpdate(release: AppUpdate.ReleaseInfo) {
+        if (_updateDownloadState.value is UpdateDownloadState.Downloading) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            _updateDownloadState.value = UpdateDownloadState.Downloading(null)
+            val destDir = java.io.File(app.cacheDir, "update")
+            val file = withContext(Dispatchers.IO) {
+                UpdateChecker().downloadApk(release.apkUrl, destDir, release.tag) { downloaded, total ->
+                    val progress = if (total > 0) {
+                        (downloaded.toFloat() / total).coerceIn(0f, 1f)
+                    } else {
+                        null
+                    }
+                    _updateDownloadState.value = UpdateDownloadState.Downloading(progress)
+                }
+            }
+            _updateDownloadState.value = if (file != null) {
+                UpdateDownloadState.Downloaded(file)
+            } else {
+                UpdateDownloadState.Failed
+            }
+        }
+    }
+
+    /** v1.0.8: back to idle after the install prompt fired or the dialog closed. */
+    fun resetUpdateDownload() {
+        _updateDownloadState.value = UpdateDownloadState.Idle
+    }
+
+    private fun isOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /** Installed (versionCode, versionName) from PackageManager. */
+    private fun installedVersion(context: Context): Pair<Int, String>? {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            PackageInfoCompat.getLongVersionCode(info).toInt() to (info.versionName ?: "")
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        private const val DAY_MS = 24L * 60 * 60 * 1000
     }
 }

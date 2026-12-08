@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="qr" path="qr/" />
+    <!-- v1.0.8: downloaded update APKs (cacheDir/update/). -->
+    <cache-path name="update" path="update/" />
 </paths>

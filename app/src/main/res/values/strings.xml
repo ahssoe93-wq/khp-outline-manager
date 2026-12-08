@@ -217,4 +217,40 @@
     <string name="select_date">Select date</string>
     <string name="ok">OK</string>
     <string name="renewal_plan">Renewal plan</string>
+
+    <!-- v1.0.8 -->
+    <string name="change_server">Change server</string>
+    <string name="move">Move</string>
+    <string name="current">Current</string>
+    <string name="moved_from">Moved from %1$s</string>
+    <string name="move_remaining">Remaining: %1$s</string>
+    <string name="move_remaining_exp">Remaining: %1$s • Exp %2$s</string>
+    <string name="key_moved">Key moved to %1$s</string>
+    <string name="error_move_failed">Could not move the key. The original key was not deleted.</string>
+    <string name="error_move_exists">A key with this name already exists on that server.</string>
+    <string name="error_move_both_servers">Key moved, but the old key could not be deleted — it now exists on both servers.</string>
+
+    <!-- v1.0.8: create one key on several servers at once -->
+    <string name="multi_server_suffix_hint">auto adds %1$s to the name</string>
+    <plurals name="will_create_keys">
+        <item quantity="one">Will create 1 key</item>
+        <item quantity="other">Will create %1$d keys</item>
+    </plurals>
+    <string name="multi_created">created</string>
+    <string name="multi_already_exists">already exists</string>
+    <string name="multi_failed">failed</string>
+    <string name="retry">Retry</string>
+    <string name="error_no_server_ticked">Tick at least one server</string>
+
+    <!-- v1.0.8: in-app update -->
+    <string name="update_title">App update</string>
+    <string name="update_check">Check for update</string>
+    <string name="update_available">New version %1$s available</string>
+    <string name="update_latest">You are on the latest version</string>
+    <string name="update_offline">No internet connection</string>
+    <string name="update_downloading">Downloading…</string>
+    <string name="update_update">Update</string>
+    <string name="update_later">Later</string>
+    <string name="update_download_failed">Download failed. Please try again.</string>
+    <string name="update_check_failed">Could not check for updates. Please try again.</string>
 </resources>

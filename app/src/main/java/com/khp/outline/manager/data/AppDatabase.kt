@@ -71,6 +71,20 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
 }
 
 /**
+ * v1.0.8: version 3 -> 4. Additive only.
+ *
+ * - keys: movedFromServer (the full display name of the source server,
+ *   e.g. "SG-FREE", for the 'Moved from SG' badge — the server knows
+ *   nothing about it, so it is app-side only like createdAtEpochMs).
+ *   Nullable TEXT, so no default is needed when adding the column.
+ */
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE keys ADD COLUMN movedFromServer TEXT")
+    }
+}
+
+/**
  * A server the user manages. The Management API URL itself is the admin
  * credential, so it is NOT stored here — it lives in EncryptedSharedPreferences
  * (see SecureStore), keyed by this row's [id]. Only non-secret metadata is here.
@@ -118,6 +132,12 @@ data class KeyEntity(
     val isTelegram: Boolean = false,
     /** v1.0.7: VIBER checkbox — small VB badge beside the name on the key card. */
     val isViber: Boolean = false,
+    /**
+     * v1.0.8: full display name of the server this key was moved FROM
+     * (e.g. "SG-FREE") — shown as the 'Moved from SG' badge. Null for
+     * keys that were never moved. App-side only; refresh preserves it.
+     */
+    val movedFromServer: String? = null,
 )
 
 /**
@@ -242,7 +262,7 @@ interface SaleDao {
 
 @Database(
     entities = [ServerEntity::class, KeyEntity::class, SaleRecord::class],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {

@@ -165,4 +165,32 @@ class BackupCodecTest {
         assertEquals("outline_My_Server_JP_2026-12-09_21-00.json", name)
         assertEquals("outline_server_2026-12-09_21-00.json", BackupCodec.backupFileName("  ", ts))
     }
+
+    // ---------- v1.0.8: movedFromServer survives backup/restore ----------
+
+    @Test
+    fun v2RoundTripPreservesMovedFromServer() {
+        val server = v2Server().copy(
+            keys = listOf(
+                v2Server().keys[0].copy(movedFromServer = "SG-FREE"),
+                v2Server().keys[1].copy(movedFromServer = null),
+            ),
+        )
+        val parsed = BackupCodec.import(BackupCodec.exportFull(listOf(server)))
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertEquals(listOf(server), v2.servers)
+        assertEquals("SG-FREE", v2.servers[0].keys[0].movedFromServer)
+        assertNull(v2.servers[0].keys[1].movedFromServer)
+    }
+
+    @Test
+    fun v2ImportWithoutMovedFromServerMeansNeverMoved() {
+        // Files written before v1.0.8 have no movedFromServer field at all.
+        val json = """{"version":2,"servers":[{"name":"S","apiUrl":"https://1.2.3.4:8443/X","trustSelfSigned":true,"keys":[
+            {"name":"Alice","password":"pw-1"}
+        ]}]}"""
+        val parsed = BackupCodec.import(json)
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertNull(v2.servers[0].keys[0].movedFromServer)
+    }
 }

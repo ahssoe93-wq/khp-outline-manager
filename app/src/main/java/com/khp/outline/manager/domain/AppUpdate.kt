@@ -1,0 +1,126 @@
+package com.khp.outline.manager.domain
+
+import org.json.JSONException
+import org.json.JSONObject
+
+/**
+ * In-app update (v1.0.8, user 2026-12-09).
+ *
+ * The app reads the PUBLIC GitHub releases API — no auth, no token:
+ *   https://api.github.com/repos/ahssoe93-wq/khp-outline-manager/releases/latest
+ * The coordinator creates the release with tag `v1.0.8`, a body line
+ * `versionCode: 9`, and the release APK attached as an asset.
+ *
+ * Pure functions only, so the rules are unit-testable without a network.
+ */
+object AppUpdate {
+
+    /** Release body line the coordinator writes, e.g. `versionCode: 9`. */
+    val VERSION_CODE_REGEX = Regex("""versionCode\s*[:=]\s*(\d+)""")
+
+    /** The newest release on GitHub, as the app needs it. */
+    data class ReleaseInfo(
+        val tag: String,
+        val body: String,
+        val apkUrl: String,
+        /** versionCode from the release body, or null when the body has none. */
+        val versionCode: Int?,
+    )
+
+    /**
+     * Parse the `releases/latest` JSON. Returns null on malformed JSON,
+     * a missing/blank tag_name, or no APK asset. When several assets end
+     * in `.apk`, the one whose name contains the release version wins;
+     * otherwise the first `.apk` asset.
+     */
+    fun parseLatestRelease(json: String): ReleaseInfo? {
+        val root = try {
+            JSONObject(json)
+        } catch (e: JSONException) {
+            return null
+        }
+        val tag = root.optString("tag_name").trim()
+        if (tag.isEmpty()) return null
+        val assets = root.optJSONArray("assets") ?: return null
+        val version = tag.trimStart('v', 'V')
+        var firstApkUrl: String? = null
+        var versionedApkUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name").trim()
+            if (!name.endsWith(".apk", ignoreCase = true)) continue
+            val url = asset.optString("browser_download_url").trim()
+            if (url.isEmpty()) continue
+            if (firstApkUrl == null) firstApkUrl = url
+            if (version.isNotEmpty() && name.contains(version)) {
+                versionedApkUrl = url
+                break
+            }
+        }
+        val apkUrl = versionedApkUrl ?: firstApkUrl ?: return null
+        val body = root.optString("body", "")
+        return ReleaseInfo(tag, body, apkUrl, extractVersionCode(body))
+    }
+
+    /** `versionCode: 9` / `versionCode=9` in the release body; null when absent. */
+    fun extractVersionCode(body: String): Int? =
+        VERSION_CODE_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+    /**
+     * TRUE when the release is newer than the installed app — and only
+     * then. The release's versionCode (from the body) wins when present:
+     * newer = release versionCode > installed versionCode. Without a
+     * versionCode in the body, fall back to comparing the tag's semver
+     * (leading 'v' stripped) against the installed versionName. Never
+     * prompt for the same or an older version; a malformed tag (or a
+     * malformed installed versionName in the fallback) is never an update.
+     */
+    fun isUpdateAvailable(
+        installedVersionCode: Int,
+        installedVersionName: String,
+        release: ReleaseInfo,
+    ): Boolean {
+        val releaseCode = release.versionCode
+        if (releaseCode != null) return releaseCode > installedVersionCode
+        val releaseSemver = parseSemver(release.tag) ?: return false
+        val installedSemver = parseSemver(installedVersionName) ?: return false
+        return compareSemver(releaseSemver, installedSemver) > 0
+    }
+
+    /**
+     * Release notes for the update dialog: the versionCode line is not
+     * user-facing, so it is dropped; the rest is capped at ~500 chars.
+     */
+    fun notesPreview(body: String, maxChars: Int = 500): String {
+        val cleaned = body.lines()
+            .filterNot { VERSION_CODE_REGEX.containsMatchIn(it) }
+            .joinToString("\n")
+            .trim()
+        return cleaned.take(maxChars)
+    }
+
+    /** "v1.0.8" / "1.0.8" -> [1, 0, 8]; null when any part is not a plain number. */
+    internal fun parseSemver(version: String): List<Int>? {
+        val stripped = version.trim().trimStart('v', 'V')
+        if (stripped.isEmpty()) return null
+        val parts = stripped.split('.')
+        if (parts.isEmpty()) return null
+        val numbers = mutableListOf<Int>()
+        for (part in parts) {
+            if (part.isEmpty() || !part.all { it.isDigit() }) return null
+            numbers += part.toIntOrNull() ?: return null
+        }
+        return numbers
+    }
+
+    /** Component-wise compare, missing parts count as 0 ("1.0" == "1.0.0"). */
+    internal fun compareSemver(a: List<Int>, b: List<Int>): Int {
+        val size = maxOf(a.size, b.size)
+        for (i in 0 until size) {
+            val av = a.getOrElse(i) { 0 }
+            val bv = b.getOrElse(i) { 0 }
+            if (av != bv) return av.compareTo(bv)
+        }
+        return 0
+    }
+}

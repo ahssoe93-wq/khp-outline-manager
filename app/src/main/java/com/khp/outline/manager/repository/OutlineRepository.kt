@@ -11,7 +11,10 @@ import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.AutoName
 import com.khp.outline.manager.domain.KeyPreset
+import com.khp.outline.manager.domain.MoveKey
+import com.khp.outline.manager.domain.MultiCreate
 import com.khp.outline.manager.domain.RestorePlan
+import com.khp.outline.manager.domain.ServerCreateResult
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.domain.closedDays
@@ -45,6 +48,8 @@ data class KeyRow(
     val priceKs: Long? = null,
     /** v1.0.3: when a credit key was paid (null = unpaid). */
     val paidAtEpochMs: Long? = null,
+    /** v1.0.8: source server display name when this key was moved here (null = never moved). */
+    val movedFromServer: String? = null,
 ) {
     val isExpired: Boolean get() = expiresAtEpochMs != null && expiresAtEpochMs < System.currentTimeMillis()
     /** Counts as a paid sale: has a price and is not an unpaid credit key. */
@@ -109,7 +114,15 @@ class OutlineRepository(
         isCredit = key.isCredit,
         priceKs = key.priceKs,
         paidAtEpochMs = key.paidAtEpochMs,
+        movedFromServer = key.movedFromServer,
     )
+
+    /** The display row for one key (for Create & Copy after a create). */
+    suspend fun getKeyRow(serverId: String, keyId: String): KeyRow? {
+        val entity = db.serverDao().getById(serverId) ?: return null
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return null
+        return toKeyRow(entity, key)
+    }
 
     /** Parse pasted input: bare Management API URL, or installer JSON. */
     fun parseServerInput(rawInput: String): ParsedServerInput? = ServerInput.parse(rawInput)
@@ -260,6 +273,9 @@ class OutlineRepository(
                     dontCount = prev?.dontCount ?: false,
                     isTelegram = prev?.isTelegram ?: false,
                     isViber = prev?.isViber ?: false,
+                    // v1.0.8: move origin survives refresh — the server
+                    // knows nothing about it, like the other app-side meta.
+                    movedFromServer = prev?.movedFromServer,
                     updatedAt = now,
                 )
             }
@@ -359,6 +375,72 @@ class OutlineRepository(
     suspend fun markKeyPaid(serverId: String, keyId: String) {
         val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
         db.keyDao().upsert(key.copy(paidAtEpochMs = System.currentTimeMillis()))
+    }
+
+    // ---------- v1.0.8: create one key on several servers at once ----------
+
+    /**
+     * Create ONE key on several servers at once (v1.0.8, user 2026-12-09
+     * ~03:06–03:08). The base name is suffixed per server by
+     * [MultiCreate.suffixedKeyName] ("KHP-VPN2" -> "KHP-VPN2-SG" on
+     * SG-FREE); the same GB / expiry / credit / price / flags apply to
+     * every server.
+     *
+     * Each server is attempted INDEPENDENTLY, in the order given: a
+     * failure on one never stops the others, and the returned list
+     * reports exactly which server got the key, which already had it,
+     * and which failed. A server that already has a key with the
+     * suffixed name is skipped ([ServerCreateResult.AlreadyCreated]) —
+     * never duplicated — so a retry that re-runs only the failed
+     * servers is safe even when tapped twice. Unknown / duplicate
+     * server ids report [ServerCreateResult.Failed] / are created once.
+     *
+     * Sales follow the existing per-server rule: each [createKey] call
+     * records a sale when the key counts as one (price set, not
+     * dontCount, not credit) — one sale per created key, none for a
+     * server that already had the key.
+     */
+    suspend fun createKeyOnServers(
+        serverIds: List<String>,
+        gb: Long? = null,
+        expiresAtEpochMs: Long? = null,
+        isCredit: Boolean = false,
+        priceKs: Long? = null,
+        baseName: String,
+        termMonths: Int? = null,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+    ): List<ServerCreateResult> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<ServerCreateResult>()
+        for (serverId in serverIds.distinct()) {
+            val entity = db.serverDao().getById(serverId)
+            if (entity == null) {
+                results += ServerCreateResult.Failed(serverId)
+                continue
+            }
+            val suffixed = MultiCreate.suffixedKeyName(
+                baseName, entity.displayName.ifBlank { entity.serverName },
+            )
+            // Best-effort refresh so the name-exists check sees the
+            // server's truth (same as moveKey); a failed refresh falls
+            // back to the cache and the create can still proceed.
+            runCatching { refreshServer(serverId) }
+            val existing = db.keyDao().getForServer(serverId)
+                .firstOrNull { it.name == suffixed }
+            if (existing != null) {
+                results += ServerCreateResult.AlreadyCreated(serverId, existing.keyId)
+                continue
+            }
+            val newId = createKey(
+                serverId, gb, expiresAtEpochMs, isCredit, priceKs, suffixed,
+                termMonths = termMonths, dontCount = dontCount,
+                isTelegram = isTelegram, isViber = isViber,
+            )
+            if (newId != null) results += ServerCreateResult.Created(serverId, newId)
+            else results += ServerCreateResult.Failed(serverId)
+        }
+        results
     }
 
     // ---------- v1.0.7: sales recording ----------
@@ -514,6 +596,9 @@ class OutlineRepository(
         priceKs: Long?,
         paidAtEpochMs: Long?,
         expiresAtEpochMs: Long?,
+        /** v1.0.8: applied only when non-null — an old backup file with no
+         *  value must not wipe a badge the key already has. */
+        movedFromServer: String? = null,
     ) {
         val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
         db.keyDao().upsert(
@@ -522,8 +607,131 @@ class OutlineRepository(
                 priceKs = priceKs,
                 paidAtEpochMs = paidAtEpochMs,
                 expiresAtEpochMs = expiresAtEpochMs,
+                movedFromServer = movedFromServer ?: key.movedFromServer,
             ),
         )
+    }
+
+    // ---------- v1.0.8: Change server / Move key ----------
+
+    /** Why a move failed before anything was created on the target. */
+    enum class MoveFailure {
+        KeyNotFound,
+        PasswordUnparsable,
+        NameExists,
+        CreateError,
+        PasswordMismatch,
+    }
+
+    sealed class MoveResult {
+        /** The key now lives on the target (old key deleted). */
+        data class Success(val newKeyId: String) : MoveResult()
+        /** Nothing was created on the target; the source key is untouched. */
+        data class CreateFailed(val reason: MoveFailure) : MoveResult()
+        /** The key was created on the target but the source key could not
+         *  be deleted — it now exists on BOTH servers. */
+        data class DeleteFailed(val newKeyId: String) : MoveResult()
+    }
+
+    /**
+     * Move a key to another server (v1.0.8, user 2026-12-09 ~03:12–03:17).
+     *
+     * The new key keeps the SAME name, SAME password and SAME expiry date
+     * (remaining days preserved), but only the REMAINING GB (limit minus
+     * used). Its meta (credit / price / paid / original creation time /
+     * Don't-count / TG / VIBER) is copied, and movedFromServer records the
+     * source server's display name for the 'Moved from SG' badge.
+     *
+     * A move is NEVER a sale: [recordSaleForKey] / [recordRenewal] are
+     * never called on this path.
+     *
+     * Order matters for safety: the source key is deleted ONLY after the
+     * target key exists with the right password. A failed create leaves
+     * the original untouched; a failed delete returns [MoveResult.DeleteFailed]
+     * so the UI can say the key is on both servers.
+     */
+    suspend fun moveKey(
+        sourceServerId: String,
+        keyId: String,
+        targetServerId: String,
+    ): MoveResult = withContext(Dispatchers.IO) {
+        val sourceEntity = db.serverDao().getById(sourceServerId)
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        val targetEntity = db.serverDao().getById(targetServerId)
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        val sourceApiUrl = secureStore.getApiUrl(sourceServerId)
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        val targetApiUrl = secureStore.getApiUrl(targetServerId)
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        val sourceDisplayName = sourceEntity.displayName.ifBlank { sourceEntity.serverName }
+        // Fresh usage for the remaining-GB calculation; a failed refresh
+        // falls back to the cache (the move can still proceed).
+        runCatching { refreshServer(sourceServerId) }
+        runCatching { refreshServer(targetServerId) }
+        val source = db.keyDao().getForServer(sourceServerId)
+            .firstOrNull { it.keyId == keyId }
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        val password = SsLink.parse(source.accessUrl)?.password?.takeIf { it.isNotBlank() }
+            ?: return@withContext MoveResult.CreateFailed(MoveFailure.PasswordUnparsable)
+        // Guard: the target must not already have a key with this name —
+        // failing here leaves the source key untouched. (Same-server moves
+        // are caught by this too: the source key itself is the clash.)
+        if (db.keyDao().getForServer(targetServerId).any { it.name == source.name }) {
+            return@withContext MoveResult.CreateFailed(MoveFailure.NameExists)
+        }
+        val targetMode = trustModeFor(targetEntity)
+        val created = try {
+            api.createKey(targetApiUrl, targetMode, source.name, password)
+        } catch (e: Exception) {
+            return@withContext MoveResult.CreateFailed(MoveFailure.CreateError)
+        }
+        // Verify the server honoured the password (same pattern as
+        // restoreFullBackup): a wrong-password key would break the link.
+        val returnedPassword = SsLink.parse(created.accessUrl)?.password ?: created.password
+        if (returnedPassword != password) {
+            runCatching { api.deleteKey(targetApiUrl, targetMode, created.id) }
+            return@withContext MoveResult.CreateFailed(MoveFailure.PasswordMismatch)
+        }
+        // Remaining GB only; no limit on the source means no limit here.
+        // A failed limit step does NOT fail the move (same as createKey).
+        val remaining = MoveKey.remainingLimitBytes(source.dataLimitBytes, source.trafficBytes)
+        if (remaining != null) {
+            runCatching { api.setDataLimit(targetApiUrl, targetMode, created.id, remaining) }
+        }
+        runCatching { refreshServer(targetServerId) }
+        val now = System.currentTimeMillis()
+        val fresh = db.keyDao().getForServer(targetServerId)
+            .firstOrNull { it.keyId == created.id }
+            ?: KeyEntity(
+                serverId = targetServerId,
+                keyId = created.id,
+                name = created.name,
+                accessUrl = created.accessUrl,
+                trafficBytes = null,
+                dataLimitBytes = remaining ?: created.dataLimitBytes,
+                expiresAtEpochMs = null,
+                updatedAt = now,
+            )
+        db.keyDao().upsert(
+            fresh.copy(
+                expiresAtEpochMs = source.expiresAtEpochMs,
+                isCredit = source.isCredit,
+                priceKs = source.priceKs,
+                paidAtEpochMs = source.paidAtEpochMs,
+                // ORIGINAL creation time — the moved key keeps its date
+                // for sales history (it is not a new sale).
+                createdAtEpochMs = source.createdAtEpochMs,
+                dontCount = source.dontCount,
+                isTelegram = source.isTelegram,
+                isViber = source.isViber,
+                movedFromServer = sourceDisplayName,
+            ),
+        )
+        // Only now, with the target key in place, delete the source.
+        if (!deleteKey(sourceServerId, keyId)) {
+            return@withContext MoveResult.DeleteFailed(created.id)
+        }
+        MoveResult.Success(created.id)
     }
 
     suspend fun renameKey(serverId: String, keyId: String, name: String): Boolean =
@@ -660,6 +868,7 @@ class OutlineRepository(
                 isCredit = key.isCredit,
                 priceKs = key.priceKs,
                 paidAtEpochMs = key.paidAtEpochMs,
+                movedFromServer = key.movedFromServer,
             )
         }
         return BackupCodec.FullBackupServer(
@@ -835,6 +1044,8 @@ class OutlineRepository(
                                             isCredit = action.backup.isCredit,
                                             priceKs = action.backup.priceKs,
                                             paidAtEpochMs = action.backup.paidAtEpochMs,
+                                            movedFromServer = action.backup.movedFromServer
+                                                ?: key.movedFromServer,
                                         ),
                                     )
                                 }
@@ -860,6 +1071,7 @@ class OutlineRepository(
                                     priceKs = action.backup.priceKs,
                                     paidAtEpochMs = action.backup.paidAtEpochMs,
                                     expiresAtEpochMs = action.backup.expiresAtEpochMs,
+                                    movedFromServer = action.backup.movedFromServer,
                                 )
                                 keysUpdated++
                             } catch (e: Exception) {
@@ -873,6 +1085,7 @@ class OutlineRepository(
                                 priceKs = action.backup.priceKs,
                                 paidAtEpochMs = action.backup.paidAtEpochMs,
                                 expiresAtEpochMs = action.backup.expiresAtEpochMs,
+                                movedFromServer = action.backup.movedFromServer,
                             )
                             keysSkipped++
                         }

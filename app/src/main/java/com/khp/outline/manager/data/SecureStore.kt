@@ -12,15 +12,21 @@ import androidx.security.crypto.MasterKey
  * control of the server), so it must never sit in plain SharedPreferences,
  * in the Room database, in logs, or in a backup file in plaintext.
  * Backed by the Android Keystore via EncryptedSharedPreferences.
+ *
+ * Open for tests only: [MoveKeyRepositoryTest] substitutes a fake URL
+ * store so the repository's move path can run against MockWebServer.
  */
-class SecureStore(context: Context) {
+open class SecureStore(context: Context?) {
 
     private val prefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context)
+        // Nullable only so unit tests can substitute a fake store without
+        // an Android Context; production always passes a real one.
+        val ctx = requireNotNull(context) { "SecureStore needs a Context" }
+        val masterKey = MasterKey.Builder(ctx)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
         EncryptedSharedPreferences.create(
-            context,
+            ctx,
             "khp_secure_prefs",
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -32,7 +38,7 @@ class SecureStore(context: Context) {
         prefs.edit().putString("api_url_$serverId", apiUrl).apply()
     }
 
-    fun getApiUrl(serverId: String): String? = prefs.getString("api_url_$serverId", null)
+    open fun getApiUrl(serverId: String): String? = prefs.getString("api_url_$serverId", null)
 
     fun removeApiUrl(serverId: String) {
         prefs.edit().remove("api_url_$serverId").apply()

@@ -37,6 +37,8 @@ object BackupCodec {
         val isCredit: Boolean,
         val priceKs: Long?,
         val paidAtEpochMs: Long?,
+        /** v1.0.8: source server of a moved key (null = never moved). */
+        val movedFromServer: String? = null,
     )
 
     /** v2: one server with its keys. */
@@ -97,6 +99,7 @@ object BackupCodec {
                     put("isCredit", k.isCredit)
                     if (k.priceKs != null) put("priceKs", k.priceKs)
                     if (k.paidAtEpochMs != null) put("paidAtEpochMs", k.paidAtEpochMs)
+                    if (k.movedFromServer != null) put("movedFromServer", k.movedFromServer)
                 })
             }
             arr.put(JSONObject().apply {
@@ -189,6 +192,8 @@ object BackupCodec {
                         isCredit = ko.optBoolean("isCredit", false),
                         priceKs = if (ko.isNull("priceKs")) null else ko.optLong("priceKs"),
                         paidAtEpochMs = if (ko.isNull("paidAtEpochMs")) null else ko.optLong("paidAtEpochMs"),
+                        // v1.0.8: absent in older files -> null (never moved).
+                        movedFromServer = ko.optString("movedFromServer", "").ifEmpty { null },
                     )
                 }
                 servers += FullBackupServer(

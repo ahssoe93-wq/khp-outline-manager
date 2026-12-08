@@ -125,10 +125,15 @@ import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.data.loadAutoBackupSettings
 import com.khp.outline.manager.data.saveAutoBackupSettings
+import com.khp.outline.manager.data.buildInstallIntent
+import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.AutoName
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
+import com.khp.outline.manager.domain.MoveKey
+import com.khp.outline.manager.domain.MultiCreate
 import com.khp.outline.manager.domain.PinLock
+import com.khp.outline.manager.domain.ServerCreateResult
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageAlertReason
 import com.khp.outline.manager.domain.UsageFormat
@@ -142,6 +147,7 @@ import com.khp.outline.manager.domain.lastValidDayMs
 import com.khp.outline.manager.domain.saleRows
 import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.domain.salesForMonth
+import com.khp.outline.manager.domain.summarizeMultiCreate
 import com.khp.outline.manager.domain.summarizeSales
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.ui.KhpColors
@@ -255,6 +261,10 @@ private sealed interface Dialog {
     data class ServerBackup(val serverId: String) : Dialog
     /** v1.0.7: QR code dialog for one key. */
     data class QrKey(val row: KeyRow) : Dialog
+    /** v1.0.8: Change server picker for one key. */
+    data class ChangeServer(val row: KeyRow) : Dialog
+    /** v1.0.8: in-app update prompt for a newer release. */
+    data class UpdateAvailable(val release: AppUpdate.ReleaseInfo) : Dialog
     /** v1.0.7: bulk delete of expired keys (count shown first). */
     data class DeleteExpired(val serverId: String, val count: Int) : Dialog
 }
@@ -302,6 +312,30 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
         }
     }
 
+    // v1.0.8: automatic update check — once per launch, throttled to once
+    // a day by the ViewModel; silent unless a newer version is found, and
+    // it never interrupts an open dialog.
+    LaunchedEffect(Unit) {
+        vm.checkForUpdate(manual = false) { result ->
+            if (result is UpdateCheckResult.Available && dialog == Dialog.None) {
+                dialog = Dialog.UpdateAvailable(result.release)
+            }
+        }
+    }
+
+    // v1.0.8: when the APK finishes downloading, fire the system install
+    // prompt from the Activity (the ViewModel never starts activities)
+    // and dismiss the update dialog.
+    val downloadState by vm.updateDownloadState.collectAsState()
+    LaunchedEffect(downloadState) {
+        val state = downloadState
+        if (state is UpdateDownloadState.Downloaded) {
+            runCatching { context.startActivity(buildInstallIntent(context, state.file)) }
+            vm.resetUpdateDownload()
+            if (dialog is Dialog.UpdateAvailable) dialog = Dialog.None
+        }
+    }
+
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri -> if (uri != null) vm.exportBackup(uri) }
@@ -344,6 +378,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     }
     val onDeleteKey: (KeyRow) -> Unit = { row -> dialog = Dialog.DeleteKey(row) }
     val onQrKey: (KeyRow) -> Unit = { row -> dialog = Dialog.QrKey(row) }
+    val onChangeServer: (KeyRow) -> Unit = { row -> dialog = Dialog.ChangeServer(row) }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -378,6 +413,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onEditPresets = { dialog = Dialog.PresetEditor },
                 hideExpired = vm.hideExpired.collectAsState().value,
                 onToggleHideExpired = { vm.setHideExpired(it) },
+                onUpdateAvailable = { release -> dialog = Dialog.UpdateAvailable(release) },
             )
             showDailySales -> DailySalesScreen(
                 vm = vm,
@@ -397,6 +433,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onEditKey = onEditKey,
                 onDeleteKey = onDeleteKey,
                 onQrKey = onQrKey,
+                onChangeServer = onChangeServer,
             )
             else -> {
                 val serverId = selectedServerId!!
@@ -412,6 +449,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     onEditKey = onEditKey,
                     onDeleteKey = onDeleteKey,
                     onQrKey = onQrKey,
+                    onChangeServer = onChangeServer,
                     onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(serverId, count) },
                 )
             }
@@ -523,12 +561,31 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             ) else dialog = Dialog.None
         }
         is Dialog.QrKey -> QrCodeDialog(row = d.row, onDismiss = { dialog = Dialog.None })
+        is Dialog.ChangeServer -> {
+            val isMoving by vm.isMovingKey.collectAsState()
+            ChangeServerDialog(
+                row = d.row,
+                servers = servers,
+                isMoving = isMoving,
+                onDismiss = { dialog = Dialog.None },
+                onMove = { targetServerId ->
+                    vm.moveKey(d.row.serverId, d.row.keyId, targetServerId) { dialog = Dialog.None }
+                },
+            )
+        }
         is Dialog.DeleteExpired -> ConfirmDialog(
             titleRes = R.string.delete_expired_keys,
             bodyText = context.getString(R.string.delete_expired_confirm, d.count),
             confirmRes = R.string.delete,
             onDismiss = { dialog = Dialog.None },
             onConfirm = { vm.deleteExpiredKeys(d.serverId); dialog = Dialog.None },
+        )
+        is Dialog.UpdateAvailable -> UpdateDialog(
+            release = d.release,
+            downloadState = downloadState,
+            onDismiss = { dialog = Dialog.None },
+            onUpdate = { vm.downloadUpdate(d.release) },
+            onCloseAfterFailure = { vm.resetUpdateDownload(); dialog = Dialog.None },
         )
         Dialog.None -> Unit
     }
@@ -676,6 +733,7 @@ private fun ServersScreen(
     onEditKey: (KeyRow) -> Unit,
     onDeleteKey: (KeyRow) -> Unit,
     onQrKey: (KeyRow) -> Unit,
+    onChangeServer: (KeyRow) -> Unit,
 ) {
     val servers by vm.servers.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
@@ -748,6 +806,7 @@ private fun ServersScreen(
                                 onQr = { onQrKey(row) },
                                 onEdit = { onEditKey(row) },
                                 onDelete = { onDeleteKey(row) },
+                                onChangeServer = { onChangeServer(row) },
                                 isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                                 isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                                 alerts = alertsByKey[row.serverId + "/" + row.keyId]
@@ -1085,6 +1144,7 @@ private fun KeysScreen(
     onEditKey: (KeyRow) -> Unit,
     onDeleteKey: (KeyRow) -> Unit,
     onQrKey: (KeyRow) -> Unit,
+    onChangeServer: (KeyRow) -> Unit,
     onDeleteExpired: (Int) -> Unit,
 ) {
     val servers by vm.servers.collectAsState()
@@ -1328,6 +1388,7 @@ private fun KeysScreen(
                             onQr = { onQrKey(row) },
                             onEdit = { onEditKey(row) },
                             onDelete = { onDeleteKey(row) },
+                            onChangeServer = { onChangeServer(row) },
                             isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                             isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                             alerts = alertsByKey[row.serverId + "/" + row.keyId]
@@ -1649,7 +1710,10 @@ private fun CreditDetailDialog(
  * displays its own day, not the next morning). Lime TG / VB pills sit
  * immediately right of the display name when set; a usage-alert warning
  * row appears under the usage line when the key is near its limit or
- * using suspiciously fast. */
+ * using suspiciously fast.
+ *
+ * v1.0.8: a lime 'Moved from SG' pill sits after the TG/VB pills when
+ * the key was moved from another server. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun KeyRowCard(
@@ -1660,6 +1724,7 @@ private fun KeyRowCard(
     onQr: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onChangeServer: () -> Unit = {},
     isTelegram: Boolean = false,
     isViber: Boolean = false,
     alerts: List<UsageAlertReason> = emptyList(),
@@ -1696,6 +1761,14 @@ private fun KeyRowCard(
                 if (isViber) {
                     Spacer(Modifier.width(6.dp))
                     BadgePill(text = "VB", containerColor = KhpColors.Lime, textColor = Color.Black)
+                }
+                // v1.0.8: 'Moved from SG' — after the TG/VB pills.
+                row.movedFromServer?.let { from ->
+                    Spacer(Modifier.width(6.dp))
+                    BadgePill(
+                        text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
+                        containerColor = KhpColors.Lime, textColor = Color.Black,
+                    )
                 }
                 if (row.isCredit && row.paidAtEpochMs == null) {
                     Spacer(Modifier.width(8.dp))
@@ -1785,6 +1858,7 @@ private fun KeyRowCard(
             onCopy = { menuOpen = false; onCopy() },
             onQr = { menuOpen = false; onQr() },
             onEdit = { menuOpen = false; onEdit() },
+            onChangeServer = { menuOpen = false; onChangeServer() },
             onDelete = { menuOpen = false; onDelete() },
         )
     }
@@ -1802,7 +1876,8 @@ private fun BadgePill(text: String, containerColor: Color, textColor: Color) {
     }
 }
 
-/** v1.0.7: the key's centered menu card — Copy / QR / Edit / Delete. */
+/** v1.0.7: the key's centered menu card — Copy / QR / Edit / Delete.
+ *  v1.0.8: 'Change server' sits between Edit and Delete. */
 @Composable
 private fun KeyMenuDialog(
     displayName: String,
@@ -1810,6 +1885,7 @@ private fun KeyMenuDialog(
     onCopy: () -> Unit,
     onQr: () -> Unit,
     onEdit: () -> Unit,
+    onChangeServer: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss) {
@@ -1832,7 +1908,140 @@ private fun KeyMenuDialog(
                 MenuRow(text = stringResource(R.string.copy), textColor = KhpColors.Lime, onClick = onCopy)
                 MenuRow(text = "QR", textColor = KhpColors.OnBackground, onClick = onQr)
                 MenuRow(text = stringResource(R.string.edit), textColor = KhpColors.OnBackground, onClick = onEdit)
+                MenuRow(text = stringResource(R.string.change_server), textColor = KhpColors.Lime, onClick = onChangeServer)
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDelete)
+            }
+        }
+    }
+}
+
+/**
+ * v1.0.8: Change server picker (sample v107-changeserver-picker-sample.png).
+ * Title + key name + a lime 'Remaining: <remaining GB> • Exp <D/M/YYYY>'
+ * line, then one row per server in the app: the CURRENT server is dimmed
+ * with 'Current' and not selectable; tapping another selects it (lime
+ * fill). Move is disabled until a target is selected.
+ */
+@Composable
+private fun ChangeServerDialog(
+    row: KeyRow,
+    servers: List<ServerEntity>,
+    isMoving: Boolean,
+    onDismiss: () -> Unit,
+    onMove: (String) -> Unit,
+) {
+    var selectedId by remember { mutableStateOf<String?>(null) }
+    val remaining = remember(row) { MoveKey.remainingLimitBytes(row.dataLimitBytes, row.trafficBytes) }
+    val remainingText = if (remaining != null) UsageFormat.formatBytes(remaining)
+    else stringResource(R.string.no_gb_limit)
+    val remainingLine = if (row.expiresAtEpochMs != null) {
+        stringResource(
+            R.string.move_remaining_exp,
+            remainingText,
+            MoveKey.formatExpiryDMY(row.expiresAtEpochMs),
+        )
+    } else {
+        stringResource(R.string.move_remaining, remainingText)
+    }
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = stringResource(R.string.change_server),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = SsLink.displayName(row.displayName, row.expiresAtEpochMs),
+                    color = KhpColors.OnSurfaceMuted,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = remainingLine,
+                    color = KhpColors.Lime,
+                    fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                servers.forEachIndexed { index, server ->
+                    if (index > 0) Spacer(Modifier.height(8.dp))
+                    val isCurrent = server.id == row.serverId
+                    val isSelected = server.id == selectedId
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .background(
+                                if (isSelected) KhpColors.Lime else Color.Transparent,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .then(
+                                if (isSelected) Modifier
+                                else Modifier.border(
+                                    1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(10.dp),
+                                ),
+                            )
+                            .then(
+                                if (isCurrent) Modifier
+                                else Modifier.clickable { selectedId = server.id },
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = server.displayName.ifBlank { server.serverName },
+                            fontSize = 16.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                            color = when {
+                                isSelected -> Color.Black
+                                isCurrent -> KhpColors.OnSurfaceMuted
+                                else -> KhpColors.OnBackground
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isCurrent) {
+                            Text(
+                                text = stringResource(R.string.current),
+                                color = KhpColors.OnSurfaceMuted,
+                                fontSize = 13.sp,
+                            )
+                        } else if (isSelected) {
+                            Text(
+                                text = "✓",
+                                color = Color.Black,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.cancel), color = KhpColors.Lime)
+                    }
+                    TextButton(
+                        onClick = { selectedId?.let { onMove(it) } },
+                        enabled = selectedId != null && !isMoving,
+                    ) {
+                        Text(stringResource(R.string.move), color = KhpColors.Lime)
+                    }
+                }
             }
         }
     }
@@ -1983,6 +2192,7 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val context = LocalContext.current
     val presets by vm.presets.collectAsState()
+    val servers by vm.servers.collectAsState()
     var name by remember { mutableStateOf("") }
     var selectedPreset by remember { mutableStateOf<KeyPreset?>(null) }
     var isCredit by remember { mutableStateOf(false) }
@@ -1995,14 +2205,112 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
     var gbFocused by remember { mutableStateOf(false) }
     var priceFocused by remember { mutableStateOf(false) }
     var errorRes by remember { mutableStateOf<Int?>(null) }
+    // v1.0.8: multi-server create — the Servers section shows only when
+    // the app has more than one server; with a single server the dialog
+    // behaves exactly as before (no section, no suffix, same path).
+    val multiServer = servers.size > 1
+    var tickedIds by remember { mutableStateOf<Set<String>?>(null) }
+    val ticked: Set<String> = tickedIds ?: servers.map { it.id }.toSet()
+    var multiStatus by remember { mutableStateOf<List<ServerCreateResult>?>(null) }
+    var createdRows by remember { mutableStateOf<List<KeyRow>>(emptyList()) }
+    val multiScope = rememberCoroutineScope()
 
     val customActive = customGb.isNotBlank() || customDateMs != null ||
         customPrice.isNotBlank() || gbFocused || priceFocused
     val presetsDisabled = customActive
     val customDisabled = selectedPreset != null
 
+    fun displayOf(server: ServerEntity): String =
+        server.displayName.ifBlank { server.serverName }
+
+    fun shortCodeOf(server: ServerEntity): String =
+        MoveKey.shortServerCode(displayOf(server)).ifEmpty { displayOf(server) }
+
+    fun copyCreatedLinks(rows: List<KeyRow>) {
+        if (rows.isEmpty()) return
+        copyText(
+            context,
+            rows.joinToString("\n") {
+                SsLink.taggedShareUrl(it.shareUrl, it.displayName, it.expiresAtEpochMs)
+            },
+        )
+        Toast.makeText(context, context.getString(R.string.copied_link), Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * v1.0.8: one multi-server attempt finished. Servers that have the
+     * key now (created, or already there) contribute their link; when
+     * every server is done the links are copied and the dialog closes,
+     * otherwise the dialog stays open on the per-server status list so
+     * the user can retry just the failed servers.
+     */
+    fun handleMultiResult(results: List<ServerCreateResult>) {
+        multiScope.launch {
+            val summary = summarizeMultiCreate(results)
+            val newRows = results.mapNotNull { result ->
+                val keyId = when (result) {
+                    is ServerCreateResult.Created -> result.keyId
+                    is ServerCreateResult.AlreadyCreated -> result.keyId
+                    is ServerCreateResult.Failed -> null
+                } ?: return@mapNotNull null
+                vm.keyRowFor(result.serverId, keyId)
+            }
+            val allRows = (createdRows + newRows).distinctBy { it.serverId to it.keyId }
+            createdRows = allRows
+            if (summary.hasFailure) {
+                val retriedIds = results.map { it.serverId }.toSet()
+                multiStatus = (multiStatus ?: emptyList())
+                    .filter { it.serverId !in retriedIds } + results
+            } else {
+                copyCreatedLinks(allRows)
+                onDismiss()
+            }
+        }
+    }
+
+    /** v1.0.8: run the current form on the given servers (preset or custom path). */
+    fun createMulti(serverIds: List<String>) {
+        val onResult: (List<ServerCreateResult>) -> Unit = { results -> handleMultiResult(results) }
+        val baseName = name.trim()
+        if (selectedPreset != null) {
+            vm.createKeyOnServersWithPreset(
+                selectedPreset!!, serverIds, isCredit = isCredit, baseName = baseName,
+                dontCount = dontCount, isTelegram = isTelegram, isViber = isViber,
+                onResult = onResult,
+            )
+            return
+        }
+        val gb = customGb.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
+        if (customGb.isNotBlank() && gb == null) { errorRes = R.string.invalid_gb; return }
+        val price = customPrice.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
+        if (customPrice.isNotBlank() && price == null) { errorRes = R.string.invalid_price; return }
+        val expiresAt = customDateMs?.let { ExpiryInput.night12(it) }
+        vm.createKeyOnServers(
+            serverIds = serverIds, gb = gb, expiresAtEpochMs = expiresAt,
+            isCredit = isCredit, priceKs = price, baseName = baseName,
+            dontCount = dontCount, isTelegram = isTelegram, isViber = isViber,
+            onResult = onResult,
+        )
+    }
+
+    /** v1.0.8: retry ONLY the failed servers. Servers that already got the
+     *  key are never re-created — the repository answers AlreadyCreated
+     *  for them — so tapping Retry twice cannot duplicate a key. */
+    fun retryFailed() {
+        val failedIds = multiStatus
+            ?.filterIsInstance<ServerCreateResult.Failed>()
+            ?.map { it.serverId }.orEmpty()
+        if (failedIds.isEmpty()) return
+        createMulti(failedIds)
+    }
+
     fun create() {
         if (name.isBlank()) { errorRes = R.string.error_name_required; return }
+        if (multiServer) {
+            if (ticked.isEmpty()) { errorRes = R.string.error_no_server_ticked; return }
+            createMulti(servers.filter { it.id in ticked }.map { it.id })
+            return
+        }
         val onCreated: (KeyRow?) -> Unit = { row ->
             if (row != null) {
                 copyText(
@@ -2042,6 +2350,31 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // v1.0.8: after a partial multi-server create the dialog
+                // stays open on this per-server status list.
+                if (multiStatus != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        multiStatus!!.forEach { result ->
+                            val serverName = servers.firstOrNull { it.id == result.serverId }
+                                ?.let { displayOf(it) } ?: result.serverId
+                            val (mark, textRes, failed) = when (result) {
+                                is ServerCreateResult.Created -> Triple("✓", R.string.multi_created, false)
+                                is ServerCreateResult.AlreadyCreated -> Triple("✓", R.string.multi_already_exists, false)
+                                is ServerCreateResult.Failed -> Triple("✗", R.string.multi_failed, true)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    serverName, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "$mark ${stringResource(textRes)}", fontSize = 14.sp,
+                                    color = if (failed) KhpColors.Red else KhpColors.Lime,
+                                )
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; errorRes = null },
                     modifier = Modifier.fillMaxWidth(),
@@ -2049,6 +2382,36 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     placeholder = { Text(stringResource(R.string.key_name)) },
                     singleLine = true,
                 )
+                // v1.0.8: Servers — one tick box per server, all ticked by
+                // default. Hidden entirely with a single server (the
+                // single-server path below stays exactly as before).
+                if (multiServer) {
+                    Text(stringResource(R.string.servers_title), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    servers.chunked(3).forEach { rowServers ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowServers.forEach { server ->
+                                CheckBoxCard(
+                                    checked = server.id in ticked,
+                                    onCheckedChange = { checked ->
+                                        tickedIds = if (checked) ticked + server.id else ticked - server.id
+                                    },
+                                    label = shortCodeOf(server),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            repeat(3 - rowServers.size) { Spacer(modifier = Modifier.weight(1f)) }
+                        }
+                    }
+                    val codes = servers.filter { it.id in ticked }
+                        .map { "-${MoveKey.shortServerCode(displayOf(it))}" }
+                        .filter { it.length > 1 }
+                    if (codes.isNotEmpty()) {
+                        Text(
+                            stringResource(R.string.multi_server_suffix_hint, codes.joinToString(" / ")),
+                            fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                }
                 Text(stringResource(R.string.preset), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 presets.forEach { preset ->
                     PresetRow(
@@ -2114,18 +2477,55 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                         modifier = Modifier.weight(1f),
                     )
                 }
+                // v1.0.8: "Will create N keys" preview, live as servers
+                // are ticked/unticked and as the preset/custom choice
+                // changes — the sample's format (name • GB • Exp D/M/YYYY).
+                if (multiServer && multiStatus == null && name.isNotBlank() && ticked.isNotEmpty()) {
+                    val previewGb = selectedPreset?.gb ?: customGb.trim().toLongOrNull()
+                    val previewExpiry = selectedPreset?.let { ExpiryInput.presetExpiryEpochMs(it.months) }
+                        ?: customDateMs?.let { ExpiryInput.night12(it) }
+                    val tickedServers = servers.filter { it.id in ticked }
+                    Text(
+                        pluralStringResource(R.plurals.will_create_keys, tickedServers.size, tickedServers.size),
+                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    )
+                    tickedServers.forEach { server ->
+                        Text(
+                            "•  " + MultiCreate.formatPreviewLine(
+                                MultiCreate.suffixedKeyName(name.trim(), displayOf(server)),
+                                previewGb, previewExpiry,
+                            ),
+                            fontSize = 14.sp, color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                }
                 if (errorRes != null) {
                     Text(stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = { create() },
-                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-            ) { Text(stringResource(R.string.create_and_copy), fontWeight = FontWeight.Bold) }
+            // v1.0.8: after a partial multi-server create the Create button
+            // becomes Retry — it re-runs ONLY the failed servers.
+            val hasFailed = multiStatus
+                ?.any { it is ServerCreateResult.Failed } == true
+            if (multiStatus != null && hasFailed) {
+                Button(
+                    onClick = { retryFailed() },
+                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                ) { Text(stringResource(R.string.retry), fontWeight = FontWeight.Bold) }
+            } else if (multiStatus == null) {
+                Button(
+                    onClick = { create() },
+                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                ) { Text(stringResource(R.string.create_and_copy), fontWeight = FontWeight.Bold) }
+            }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(if (multiStatus != null) R.string.close else R.string.cancel))
+            }
+        },
     )
 }
 
@@ -2532,6 +2932,99 @@ private fun AboutDialog(onDismiss: () -> Unit) {
     )
 }
 
+/** v1.0.8: in-app update dialog. Idle shows the release notes with
+ *  Update / Later; while downloading it shows a linear progress bar +
+ *  percent and cannot be dismissed; on failure it shows a short error
+ *  with a Close button; on success the Activity fires the system install
+ *  prompt and dismisses the dialog (see AppNav). */
+@Composable
+private fun UpdateDialog(
+    release: AppUpdate.ReleaseInfo,
+    downloadState: UpdateDownloadState,
+    onDismiss: () -> Unit,
+    onUpdate: () -> Unit,
+    onCloseAfterFailure: () -> Unit,
+) {
+    val downloading = downloadState is UpdateDownloadState.Downloading
+    val failed = downloadState is UpdateDownloadState.Failed
+    val notes = remember(release.body) { AppUpdate.notesPreview(release.body) }
+    AlertDialog(
+        onDismissRequest = { if (!downloading) onDismiss() },
+        title = {
+            Text(
+                stringResource(R.string.update_available, release.tag),
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (downloadState) {
+                    is UpdateDownloadState.Downloading -> {
+                        val progress = downloadState.progress
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = KhpColors.Lime,
+                                trackColor = KhpColors.SurfaceHigh,
+                            )
+                            Text(
+                                "${(progress * 100).toInt()}%",
+                                color = KhpColors.OnSurfaceMuted,
+                                fontSize = 14.sp,
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = KhpColors.Lime,
+                                trackColor = KhpColors.SurfaceHigh,
+                            )
+                            Text(
+                                stringResource(R.string.update_downloading),
+                                color = KhpColors.OnSurfaceMuted,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
+                    is UpdateDownloadState.Failed -> {
+                        Text(
+                            stringResource(R.string.update_download_failed),
+                            color = KhpColors.Red,
+                            fontSize = 14.sp,
+                        )
+                    }
+                    else -> {
+                        if (notes.isNotBlank()) {
+                            Text(notes, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                failed -> TextButton(onClick = onCloseAfterFailure) {
+                    Text(stringResource(R.string.close))
+                }
+                downloading -> Unit
+                downloadState is UpdateDownloadState.Downloaded -> Unit
+                else -> Button(
+                    onClick = onUpdate,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = KhpColors.Lime,
+                        contentColor = Color.Black,
+                    ),
+                ) { Text(stringResource(R.string.update_update), fontWeight = FontWeight.Bold) }
+            }
+        },
+        dismissButton = {
+            if (!downloading && !failed && downloadState !is UpdateDownloadState.Downloaded) {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.update_later)) }
+            }
+        },
+    )
+}
+
 /** v1.0.7: the server's CENTERED long-press card (sample
  *  v107-server-pin-sample.png) — rows in this exact order: Copy API URL /
  *  Edit Server / Rename / Pin (or Unpin when pinned) / Backup &amp; restore
@@ -2831,6 +3324,7 @@ private fun SettingsScreen(
     onEditPresets: () -> Unit,
     hideExpired: Boolean,
     onToggleHideExpired: (Boolean) -> Unit,
+    onUpdateAvailable: (AppUpdate.ReleaseInfo) -> Unit,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as App
@@ -2979,6 +3473,41 @@ private fun SettingsScreen(
             Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.about), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Text(stringResource(R.string.about_text), color = KhpColors.OnSurfaceMuted)
+            // v1.0.8: in-app update — manual check. A manual check may
+            // speak (latest / offline toasts); the automatic launch check
+            // stays silent (see AppNav).
+            Spacer(Modifier.height(16.dp))
+            Text(stringResource(R.string.update_title), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Spacer(Modifier.height(8.dp))
+            var checkingUpdate by remember { mutableStateOf(false) }
+            OutlinedButton(
+                onClick = {
+                    if (checkingUpdate) return@OutlinedButton
+                    checkingUpdate = true
+                    vm.checkForUpdate(manual = true) { result ->
+                        checkingUpdate = false
+                        when (result) {
+                            is UpdateCheckResult.Available -> onUpdateAvailable(result.release)
+                            UpdateCheckResult.UpToDate -> Toast.makeText(
+                                context,
+                                context.getString(R.string.update_latest),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            UpdateCheckResult.Offline -> Toast.makeText(
+                                context,
+                                context.getString(R.string.update_offline),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            UpdateCheckResult.Failed -> Toast.makeText(
+                                context,
+                                context.getString(R.string.update_check_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                },
+                enabled = !checkingUpdate,
+            ) { Text(stringResource(R.string.update_check)) }
         }
         if (showSetPin) {
             SetPinDialog(
