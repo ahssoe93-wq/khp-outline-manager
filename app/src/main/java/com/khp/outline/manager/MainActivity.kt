@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -88,7 +90,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -549,21 +553,9 @@ private fun ServersScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
-            // v1.0.4: slim search box (matches the approved sample).
-            OutlinedTextField(
-                value = query,
-                onValueChange = { vm.setSearch(it) },
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                placeholder = { Text(stringResource(R.string.search_hint)) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) IconButton(onClick = { vm.setSearch("") }) {
-                        Icon(Icons.Filled.Close, contentDescription = null)
-                    }
-                },
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 14.sp),
-            )
+            // v1.0.5: slim search field (plain Row + BasicTextField — the
+            // Material3 OutlinedTextField clipped its text at 44dp).
+            SlimSearchField(query = query, onQueryChange = { vm.setSearch(it) })
             Spacer(Modifier.height(8.dp))
             if (query.isNotBlank()) {
                 if (searchResults.isEmpty()) {
@@ -616,7 +608,7 @@ private fun ServerCard(server: ServerEntity, keyCount: Int, totalTraffic: Long, 
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = stringResource(R.string.keys_count, keyCount) + "  •  " + UsageFormat.formatBytes(totalTraffic),
+                text = pluralStringResource(R.plurals.keys_count, keyCount, keyCount) + "  •  " + UsageFormat.formatBytes(totalTraffic),
                 color = KhpColors.OnSurfaceMuted,
             )
             if (!server.shareDomain.isNullOrBlank()) {
@@ -691,7 +683,7 @@ private fun KeysScreen(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = (if (status.isEmpty()) "" else "$status • ") +
-                                    stringResource(R.string.keys_count, keys.size),
+                                    pluralStringResource(R.plurals.keys_count, keys.size, keys.size),
                                 fontSize = 12.sp,
                                 color = KhpColors.OnSurfaceMuted,
                             )
@@ -762,23 +754,15 @@ private fun KeysScreen(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            // v1.0.4: slim search box (matches the approved sample).
-            OutlinedTextField(
-                value = query,
-                onValueChange = { vm.setSearch(it) },
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                placeholder = { Text(stringResource(R.string.search_hint)) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) IconButton(onClick = { vm.setSearch("") }) {
-                        Icon(Icons.Filled.Close, contentDescription = null)
-                    }
-                },
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 14.sp),
-            )
+            // v1.0.5: slim search field (plain Row + BasicTextField — the
+            // Material3 OutlinedTextField clipped its text at 44dp).
+            SlimSearchField(query = query, onQueryChange = { vm.setSearch(it) })
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(text = stringResource(R.string.sort), color = KhpColors.OnSurfaceMuted, fontSize = 14.sp)
                 FilterChip(
                     selected = sortMode == SortMode.Newest,
@@ -807,8 +791,9 @@ private fun KeysScreen(
                     text = buildString {
                         if (paidKeys.isNotEmpty()) {
                             append(
-                                stringResource(
-                                    R.string.sales_summary,
+                                pluralStringResource(
+                                    R.plurals.sales_summary,
+                                    paidKeys.size,
                                     UsageFormat.formatKs(paidKeys.sumOf { it.priceKs ?: 0L }),
                                     paidKeys.size,
                                 ),
@@ -817,8 +802,9 @@ private fun KeysScreen(
                         if (pendingKeys.isNotEmpty()) {
                             if (isNotEmpty()) append("  •  ")
                             append(
-                                stringResource(
-                                    R.string.credit_pending,
+                                pluralStringResource(
+                                    R.plurals.credit_pending,
+                                    pendingKeys.size,
                                     UsageFormat.formatKs(pendingKeys.sumOf { it.priceKs ?: 0L }),
                                     pendingKeys.size,
                                 ),
@@ -847,6 +833,60 @@ private fun KeysScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Slim 44dp search field (v1.0.5): a plain Row + BasicTextField so the text
+ *  stays vertically centred — Material3 OutlinedTextField with a fixed 44dp
+ *  height clips its placeholder text (seen on the user's phone, 2026-12-08). */
+@Composable
+private fun SlimSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .border(1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(12.dp))
+            .background(KhpColors.Surface, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Filled.Search,
+            contentDescription = null,
+            tint = KhpColors.OnSurfaceMuted,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        BasicTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            textStyle = TextStyle(fontSize = 14.sp, color = KhpColors.OnBackground),
+            cursorBrush = SolidColor(KhpColors.Lime),
+            decorationBox = { innerTextField ->
+                Box(Modifier.fillMaxWidth()) {
+                    if (query.isEmpty()) {
+                        Text(
+                            stringResource(R.string.search_hint),
+                            fontSize = 14.sp,
+                            color = KhpColors.OnSurfaceMuted,
+                            maxLines = 1,
+                        )
+                    }
+                    innerTextField()
+                }
+            },
+        )
+        if (query.isNotEmpty()) {
+            IconButton(onClick = { onQueryChange("") }) {
+                Icon(Icons.Filled.Close, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
             }
         }
     }

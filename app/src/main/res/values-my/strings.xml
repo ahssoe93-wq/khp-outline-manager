@@ -6,8 +6,8 @@
     <string name="add_server">ဆာဗာထည့်ရန်</string>
     <string name="add_key">သော့အသစ်ထုတ်ရန်</string>
     <string name="refresh">အသစ်ပြန်ယူရန်</string>
-    <string name="sort_usage">စီရန်- သုံးစွဲမှုအလိုက်</string>
-    <string name="sort_name">စီရန်- အမည်အလိုက်</string>
+    <string name="sort_usage">သုံးစွဲမှု</string>
+    <string name="sort_name">အမည်</string>
     <string name="refreshing">ပြန်ယူနေသည်…</string>
     <string name="search_hint">သော့အမည် ရှာရန် သို့မဟုတ် သော့လင့်ခ် ကပ်ရန်…</string>
     <string name="search_label">ရှာရန်</string>
@@ -66,8 +66,14 @@
     <string name="credit_badge">အကြွေး</string>
     <string name="paid">ပေးပြီးပါပြီ</string>
     <string name="mark_paid">ငွေရပြီဟု သတ်မှတ်ရန်</string>
-    <string name="sales_summary">ရောင်းရ: %1$s Ks (သော့ %2$d ခု)</string>
-    <string name="credit_pending">အကြွေး ကျန်: %1$s Ks (သော့ %2$d ခု)</string>
+    <plurals name="sales_summary">
+        <item quantity="one">ရောင်းရ: %1$s Ks (သော့ 1 ခု)</item>
+        <item quantity="other">ရောင်းရ: %1$s Ks (သော့ %2$d ခု)</item>
+    </plurals>
+    <plurals name="credit_pending">
+        <item quantity="one">အကြွေး ကျန်: %1$s Ks (သော့ 1 ခု)</item>
+        <item quantity="other">အကြွေး ကျန်: %1$s Ks (သော့ %2$d ခု)</item>
+    </plurals>
     <string name="no_gb_limit">GB ကန့်သတ်ချက် မရှိ</string>
     <string name="price_ks">%1$s Ks</string>
     <string name="edit_key">သော့ပြင်ရန်</string>
@@ -101,7 +107,10 @@
     <string name="no_keys">သော့ မရှိသေးပါ</string>
     <string name="no_keys_hint">သော့အသစ်ထုတ်ရန် “သော့အသစ်ထုတ်ရန်” ကို နှိပ်ပါ — တစ်ချက်နှိပ်ရုံပါပဲ။</string>
     <string name="no_keys_match">ရှာတာနဲ့ ကိုက်တဲ့ သော့ မရှိပါ။</string>
-    <string name="keys_count">သော့ %1$d ခု</string>
+    <plurals name="keys_count">
+        <item quantity="one">သော့ 1 ခု</item>
+        <item quantity="other">သော့ %1$d ခု</item>
+    </plurals>
     <string name="used_of_limit">%2$s ထဲက %1$s သုံးပြီးပြီ</string>
     <string name="used">%1$s သုံးပြီးပြီ</string>
     <string name="unknown_usage">သုံးစွဲမှု မသိပါ</string>
