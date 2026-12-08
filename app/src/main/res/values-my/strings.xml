@@ -13,7 +13,7 @@
     <string name="search_label">ရှာရန်</string>
     <string name="settings">ဆက်တင်များ</string>
     <string name="about">အကြောင်း</string>
-    <string name="about_text">KHP Outline Manager v1.0.4 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="about_text">KHP Outline Manager v1.0.6 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
     <string name="all_servers">ဆာဗာအားလုံး</string>
     <string name="appearance">အမြင်ပုံစံ</string>
     <string name="dark_mode">အမှောင်ပုံစံ</string>
@@ -66,6 +66,7 @@
     <string name="credit_badge">အကြွေး</string>
     <string name="paid">ပေးပြီးပါပြီ</string>
     <string name="mark_paid">ငွေရပြီဟု သတ်မှတ်ရန်</string>
+    <string name="sales_detail_title">ရောင်းရ</string>
     <plurals name="sales_summary">
         <item quantity="one">ရောင်းရ: %1$s Ks (သော့ 1 ခု)</item>
         <item quantity="other">ရောင်းရ: %1$s Ks (သော့ %2$d ခု)</item>

@@ -50,11 +50,38 @@ fun sortKeyRows(rows: List<KeyRow>, mode: SortMode): List<KeyRow> = when (mode) 
 fun filterExpiredRows(rows: List<KeyRow>, hideExpired: Boolean): List<KeyRow> =
     if (hideExpired) rows.filter { !it.isExpired } else rows
 
+/** v1.0.6: a key's sold term in months, from the user's own presets — price
+ *  match first (4,000 Ks = 1M, 7,000 = 2M, 10,000 = 3M), then GB-limit
+ *  match (400/1000/1500 GB). Null = custom (neither matches). No issue
+ *  timestamp is stored on a key, so duration can't be used. */
+fun termMonthsFor(row: KeyRow, presets: List<KeyPreset>): Int? {
+    row.priceKs?.let { price ->
+        presets.firstOrNull { it.priceKs == price }?.let { return it.months }
+    }
+    row.dataLimitBytes?.let { bytes ->
+        val gb = bytes / 1_000_000_000L
+        presets.firstOrNull { it.gb == gb }?.let { return it.months }
+    }
+    return null
+}
+
+data class SalesTermGroup(val months: Int?, val count: Int, val totalKs: Long) {
+    /** Total months in the group (months x keys); null for custom keys. */
+    val totalMonths: Int? get() = months?.let { it * count }
+}
+
+/** v1.0.6: paid keys grouped by sold term, months ascending, custom last. */
+fun groupSalesByTerm(paidKeys: List<KeyRow>, presets: List<KeyPreset>): List<SalesTermGroup> =
+    paidKeys.groupBy { termMonthsFor(it, presets) }
+        .map { (months, rows) -> SalesTermGroup(months, rows.size, rows.sumOf { it.priceKs ?: 0L }) }
+        .sortedWith(compareBy<SalesTermGroup> { it.months ?: Int.MAX_VALUE })
+
 private data class KeysState(
     val keys: List<KeyEntity>,
     val sort: SortMode,
     val query: String,
     val hideExpired: Boolean,
+    val creditOnly: Boolean,
 )
 
 data class ToastMsg(val resId: Int, val args: List<Any> = emptyList())
@@ -78,6 +105,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sortMode = MutableStateFlow(SortMode.Newest)
     val sortMode: StateFlow<SortMode> = _sortMode.asStateFlow()
+
+    /** v1.0.6: Credit filter — the 4th sort box; shows unpaid credit keys only. */
+    private val _creditOnly = MutableStateFlow(false)
+    val creditOnly: StateFlow<Boolean> = _creditOnly.asStateFlow()
 
     /** v1.0.4: hide expired keys from the list (default off). */
     private val _hideExpired = MutableStateFlow(App.isHideExpired(getApplication()))
@@ -135,7 +166,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         _sortMode,
                         _searchQuery,
                         _hideExpired,
-                    ) { keys, sort, query, hide -> KeysState(keys, sort, query, hide) }
+                        _creditOnly,
+                    ) { keys, sort, query, hide, creditOnly -> KeysState(keys, sort, query, hide, creditOnly) }
                         .collect { state ->
                             val entity = repo.getServerEntity(serverId) ?: return@collect
                             var rows = state.keys.map { repo.toKeyRow(entity, it) }
@@ -151,6 +183,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             }
                             rows = filterExpiredRows(rows, state.hideExpired)
+                            if (state.creditOnly) {
+                                rows = rows.filter { it.isCredit && it.paidAtEpochMs == null }
+                            }
                             rows = sortKeyRows(rows, state.sort)
                             _keysForSelected.value = rows
                         }
@@ -173,6 +208,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setSort(mode: SortMode) {
         _sortMode.value = mode
+    }
+
+    fun setCreditOnly(only: Boolean) {
+        _creditOnly.value = only
     }
 
     fun refreshServer(serverId: String) {

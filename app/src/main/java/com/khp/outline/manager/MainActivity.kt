@@ -16,7 +16,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -61,7 +61,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,11 +88,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -642,6 +646,10 @@ private fun KeysScreen(
     val lastCreated by vm.lastCreatedKeyId.collectAsState()
     val query by vm.searchQuery.collectAsState()
     val sortMode by vm.sortMode.collectAsState()
+    val creditOnly by vm.creditOnly.collectAsState()
+    val presets by vm.presets.collectAsState()
+    var showSalesDialog by remember { mutableStateOf(false) }
+    var showCreditDialog by remember { mutableStateOf(false) }
     val reachable by vm.serverReachable.collectAsState()
     var menuOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -758,61 +766,78 @@ private fun KeysScreen(
             // Material3 OutlinedTextField clipped its text at 44dp).
             SlimSearchField(query = query, onQueryChange = { vm.setSearch(it) })
             Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            // v1.0.6: 4 EQUAL boxes — Newest / Expiry / Usage / Credit.
+            // Credit is a filter (unpaid credit keys only), not a sort.
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(text = stringResource(R.string.sort), color = KhpColors.OnSurfaceMuted, fontSize = 14.sp)
-                FilterChip(
-                    selected = sortMode == SortMode.Newest,
-                    onClick = { vm.setSort(SortMode.Newest) },
-                    label = { Text(stringResource(R.string.sort_newest)) },
-                )
-                FilterChip(
-                    selected = sortMode == SortMode.Expiry,
-                    onClick = { vm.setSort(SortMode.Expiry) },
-                    label = { Text(stringResource(R.string.sort_expiry)) },
-                )
-                FilterChip(
-                    selected = sortMode == SortMode.Traffic,
-                    onClick = { vm.setSort(SortMode.Traffic) },
-                    label = { Text(stringResource(R.string.sort_usage)) },
-                )
-                FilterChip(
-                    selected = sortMode == SortMode.Name,
-                    onClick = { vm.setSort(SortMode.Name) },
-                    label = { Text(stringResource(R.string.sort_name)) },
-                )
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SortBox(
+                        label = stringResource(R.string.sort_newest),
+                        selected = sortMode == SortMode.Newest,
+                        selectedColor = KhpColors.Lime,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.setSort(SortMode.Newest) },
+                    )
+                    SortBox(
+                        label = stringResource(R.string.sort_expiry),
+                        selected = sortMode == SortMode.Expiry,
+                        selectedColor = KhpColors.Lime,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.setSort(SortMode.Expiry) },
+                    )
+                    SortBox(
+                        label = stringResource(R.string.sort_usage),
+                        selected = sortMode == SortMode.Traffic,
+                        selectedColor = KhpColors.Lime,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.setSort(SortMode.Traffic) },
+                    )
+                    SortBox(
+                        label = stringResource(R.string.credit_badge),
+                        selected = creditOnly,
+                        selectedColor = KhpColors.Amber,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.setCreditOnly(!creditOnly) },
+                    )
+                }
             }
             if (paidKeys.isNotEmpty() || pendingKeys.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = buildString {
-                        if (paidKeys.isNotEmpty()) {
-                            append(
-                                pluralStringResource(
-                                    R.plurals.sales_summary,
-                                    paidKeys.size,
-                                    UsageFormat.formatKs(paidKeys.sumOf { it.priceKs ?: 0L }),
-                                    paidKeys.size,
-                                ),
-                            )
-                        }
-                        if (pendingKeys.isNotEmpty()) {
-                            if (isNotEmpty()) append("  •  ")
-                            append(
-                                pluralStringResource(
-                                    R.plurals.credit_pending,
-                                    pendingKeys.size,
-                                    UsageFormat.formatKs(pendingKeys.sumOf { it.priceKs ?: 0L }),
-                                    pendingKeys.size,
-                                ),
-                            )
+                // v1.0.6: '• Sales : 2 keys = 11,000 ks • Credit : 1 Key = 10,000 ks'
+                // — Sales / Credit are tappable (underlined) and open the detail.
+                val countWord: (Int) -> String = { n -> if (n == 1) "1 Key" else "$n keys" }
+                val summary = buildAnnotatedString {
+                    if (paidKeys.isNotEmpty()) {
+                        append("• ")
+                        pushStringAnnotation(tag = "SALES", annotation = "")
+                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = KhpColors.OnBackground, textDecoration = TextDecoration.Underline)) { append("Sales") }
+                        pop()
+                        append(" : ${countWord(paidKeys.size)} = ${UsageFormat.formatKs(paidKeys.sumOf { it.priceKs ?: 0L })} ks")
+                    }
+                    if (pendingKeys.isNotEmpty()) {
+                        if (length > 0) append(" ")
+                        append("• ")
+                        pushStringAnnotation(tag = "CREDIT", annotation = "")
+                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = KhpColors.OnBackground, textDecoration = TextDecoration.Underline)) { append("Credit") }
+                        pop()
+                        append(" : ${countWord(pendingKeys.size)} = ${UsageFormat.formatKs(pendingKeys.sumOf { it.priceKs ?: 0L })} ks")
+                    }
+                }
+                ClickableText(
+                    text = summary,
+                    style = TextStyle(fontSize = 13.sp, color = KhpColors.OnSurfaceMuted),
+                    onClick = { offset ->
+                        summary.getStringAnnotations(offset, offset).firstOrNull()?.let {
+                            when (it.tag) {
+                                "SALES" -> showSalesDialog = true
+                                "CREDIT" -> showCreditDialog = true
+                            }
                         }
                     },
-                    color = KhpColors.OnSurfaceMuted,
-                    fontSize = 13.sp,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -835,6 +860,22 @@ private fun KeysScreen(
                 }
             }
         }
+    }
+    // v1.0.6: detail dialogs. The credit dialog closes itself when the last
+    // credit key is marked paid (pendingKeys becomes empty).
+    if (showSalesDialog) {
+        SalesDetailDialog(
+            groups = groupSalesByTerm(paidKeys, presets),
+            onDismiss = { showSalesDialog = false },
+        )
+    }
+    if (showCreditDialog && pendingKeys.isNotEmpty()) {
+        CreditDetailDialog(
+            rows = pendingKeys,
+            presets = presets,
+            onMarkPaid = { row -> vm.markKeyPaid(row.serverId, row.keyId) },
+            onDismiss = { showCreditDialog = false },
+        )
     }
 }
 
@@ -890,6 +931,110 @@ private fun SlimSearchField(
             }
         }
     }
+}
+
+/** One equal-width sort box (v1.0.6): selected = filled accent, else outline. */
+@Composable
+private fun SortBox(
+    label: String,
+    selected: Boolean,
+    selectedColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) selectedColor else KhpColors.Surface)
+            .border(
+                1.dp,
+                if (selected) Color.Transparent else KhpColors.SurfaceHigh,
+                RoundedCornerShape(9.dp),
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selected) Color.Black else KhpColors.OnSurfaceMuted,
+            maxLines = 1,
+        )
+    }
+}
+
+/** v1.0.6: tap Sales -> term breakdown, e.g. '1. 1 month × 2 = 8000 ks ( 2M )'. */
+@Composable
+private fun SalesDetailDialog(groups: List<SalesTermGroup>, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sales_detail_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                groups.forEachIndexed { index, g ->
+                    Text(
+                        text = if (g.months != null) {
+                            "${index + 1}. ${g.months} month × ${g.count} = ${g.totalKs} ks ( ${g.totalMonths}M )"
+                        } else {
+                            "${index + 1}. Custom × ${g.count} = ${g.totalKs} ks"
+                        },
+                        fontSize = 14.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
+        },
+    )
+}
+
+/** v1.0.6: tap Credit -> one row per person with a Paid button; tapping Paid
+ *  marks the key paid and the row leaves the list. */
+@Composable
+private fun CreditDetailDialog(
+    rows: List<KeyRow>,
+    presets: List<KeyPreset>,
+    onMarkPaid: (KeyRow) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.credit_badge), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                rows.forEachIndexed { index, row ->
+                    val months = termMonthsFor(row, presets)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (months != null) {
+                                "${index + 1}. ${row.displayName} ( ${months}M ) = ${row.priceKs ?: 0L} ks"
+                            } else {
+                                "${index + 1}. ${row.displayName} = ${row.priceKs ?: 0L} ks"
+                            },
+                            fontSize = 14.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = { onMarkPaid(row) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = KhpColors.Lime,
+                                contentColor = Color.Black,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
+        },
+    )
 }
 
 /** Thin key card (v1.0.4, matches the approved sample): Name, usage bar,
