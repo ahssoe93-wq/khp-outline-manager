@@ -51,6 +51,26 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun `fetchLatest returns a release with null apkUrl when no apk asset`() = runBlocking {
+        // v1.0.13: the network layer must NOT collapse "no asset" into
+        // null (the generic failure) — the release comes back with a
+        // null apkUrl so the UI can name the version plainly.
+        server = MockWebServer().apply { start() }
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{
+            "tag_name": "v1.0.13",
+            "body": "New stuff\n\nversionCode: 14",
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example.com/notes.txt"}
+            ]
+        }"""))
+        val checker = UpdateChecker(releasesUrl = server.url("/releases/latest").toString())
+        val release = checker.fetchLatest()
+        assertEquals("v1.0.13", release?.tag)
+        assertEquals(14, release?.versionCode)
+        assertNull(release?.apkUrl)
+    }
+
+    @Test
     fun `fetchLatest returns null on non-200`() = runBlocking {
         server = MockWebServer().apply { start() }
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))

@@ -85,6 +85,23 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
 }
 
 /**
+ * v1.0.13: version 4 -> 5. Additive only.
+ *
+ * - keys: isDisabled (the key is switched off — implemented server-side
+ *   as a 0-byte data limit, since the Outline API has no enable/disable
+ *   endpoint) + previousLimitBytes (the limit to restore on enable;
+ *   null = the key had NO limit, so enable removes the limit).
+ *   A key with limit 0 on the server and isDisabled=0 is NOT disabled —
+ *   only this flag decides; the flag is what the card/menu read.
+ */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE keys ADD COLUMN isDisabled INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE keys ADD COLUMN previousLimitBytes INTEGER")
+    }
+}
+
+/**
  * A server the user manages. The Management API URL itself is the admin
  * credential, so it is NOT stored here — it lives in EncryptedSharedPreferences
  * (see SecureStore), keyed by this row's [id]. Only non-secret metadata is here.
@@ -138,6 +155,20 @@ data class KeyEntity(
      * keys that were never moved. App-side only; refresh preserves it.
      */
     val movedFromServer: String? = null,
+    /**
+     * v1.0.13: the key is switched off (server data limit set to 0 —
+     * the Outline API has no enable/disable endpoint). False for every
+     * key made before v1.0.13 (migration default 0). Refresh preserves
+     * it; only the menu toggle flips it.
+     */
+    val isDisabled: Boolean = false,
+    /**
+     * v1.0.13: the data limit (bytes) the key had BEFORE it was
+     * disabled — restored on enable. Null = the key had NO limit, so
+     * enable removes the limit instead of setting one. Meaningless
+     * (null) while the key is enabled.
+     */
+    val previousLimitBytes: Long? = null,
 )
 
 /**
@@ -262,7 +293,7 @@ interface SaleDao {
 
 @Database(
     entities = [ServerEntity::class, KeyEntity::class, SaleRecord::class],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {

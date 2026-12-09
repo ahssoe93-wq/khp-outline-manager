@@ -18,6 +18,11 @@ import org.json.JSONObject
  * a "sales" array with its sales ledger. Old v2 files without them import
  * exactly as before (null / false / empty).
  *
+ * v1.0.13 (still version 2, all new fields optional): each key also
+ * carries "isDisabled" + "previousLimitBytes" — a disabled key restores
+ * with server limit 0 and keeps its remembered limit for enable. Old v2
+ * files without them import exactly as before (enabled).
+ *
  * WARNING: a v2 file contains Management API URLs AND every key password.
  * Anyone holding the file has full control of the servers and keys. Keep it
  * private; never share it.
@@ -55,6 +60,15 @@ object BackupCodec {
         val isTelegram: Boolean = false,
         /** v1.0.9: VIBER badge flag (false in older files). */
         val isViber: Boolean = false,
+        /**
+         * v1.0.13: switched-off state (false in older files — a restore
+         * of an old backup enables the key) + the limit to restore on
+         * enable (null = the key had no limit). When disabled,
+         * [dataLimitBytes] is 0 — the actual server limit — and this
+         * field is what remembers the real plan.
+         */
+        val isDisabled: Boolean = false,
+        val previousLimitBytes: Long? = null,
     )
 
     /**
@@ -143,6 +157,11 @@ object BackupCodec {
                     if (k.dontCount) put("dontCount", true)
                     if (k.isTelegram) put("isTelegram", true)
                     if (k.isViber) put("isViber", true)
+                    // v1.0.13: only when disabled / present, so old
+                    // readers ignore them and old files stay
+                    // byte-compatible in shape.
+                    if (k.isDisabled) put("isDisabled", true)
+                    if (k.previousLimitBytes != null) put("previousLimitBytes", k.previousLimitBytes)
                 })
             }
             // v1.0.9: this server's sales ledger. Omitted when empty, so a
@@ -259,6 +278,10 @@ object BackupCodec {
                         dontCount = ko.optBoolean("dontCount", false),
                         isTelegram = ko.optBoolean("isTelegram", false),
                         isViber = ko.optBoolean("isViber", false),
+                        // v1.0.13: absent in older files -> enabled, no
+                        // remembered limit (old backups restore as enabled).
+                        isDisabled = ko.optBoolean("isDisabled", false),
+                        previousLimitBytes = if (ko.isNull("previousLimitBytes")) null else ko.optLong("previousLimitBytes"),
                     )
                 }
                 // v1.0.9: the sales ledger. Absent in older files -> empty.

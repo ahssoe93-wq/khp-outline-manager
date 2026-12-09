@@ -52,6 +52,8 @@ data class KeyRow(
     val paidAtEpochMs: Long? = null,
     /** v1.0.8: source server display name when this key was moved here (null = never moved). */
     val movedFromServer: String? = null,
+    /** v1.0.13: switched off (server limit 0, remembered limit kept locally). */
+    val isDisabled: Boolean = false,
     /** v1.0.11: usage grew since the last refresh (status dot: green = recently used). */
     val recentlyUsed: Boolean = false,
 ) {
@@ -115,14 +117,23 @@ class OutlineRepository(
         accessUrl = key.accessUrl,
         shareUrl = shareUrlFor(entity, key.accessUrl),
         trafficBytes = key.trafficBytes,
-        dataLimitBytes = key.dataLimitBytes,
+        // v1.0.13: a disabled key's server limit is 0 by design — the
+        // card shows the REMEMBERED plan limit instead ("0 B / 400.0
+        // GB"), so the usage bar, the Edit GB field and the sales term
+        // match all keep seeing the real plan. Null remembered limit =
+        // the key had no limit ("0 B / No GB limit").
+        dataLimitBytes = if (key.isDisabled) key.previousLimitBytes else key.dataLimitBytes,
         expiresAtEpochMs = key.expiresAtEpochMs,
         isCredit = key.isCredit,
         priceKs = key.priceKs,
         paidAtEpochMs = key.paidAtEpochMs,
         movedFromServer = key.movedFromServer,
+        isDisabled = key.isDisabled,
         // v1.0.11: green dot = usage grew since the last refresh.
-        recentlyUsed = recentUseStore.get(recentUseKey(entity.id, key.keyId))?.recentlyUsed ?: false,
+        // v1.0.13: a disabled key NEVER shows green — its usage cannot
+        // grow while the limit is 0, so the dot is forced grey.
+        recentlyUsed = !key.isDisabled &&
+            (recentUseStore.get(recentUseKey(entity.id, key.keyId))?.recentlyUsed ?: false),
     )
 
     /** The display row for one key (for Create & Copy after a create). */
@@ -294,6 +305,12 @@ class OutlineRepository(
                     // v1.0.8: move origin survives refresh — the server
                     // knows nothing about it, like the other app-side meta.
                     movedFromServer = prev?.movedFromServer,
+                    // v1.0.13: disabled state + remembered limit survive
+                    // refresh — the server only knows the 0 limit, not
+                    // why it is 0. Without this a refresh would silently
+                    // re-enable every disabled key in the local cache.
+                    isDisabled = prev?.isDisabled ?: false,
+                    previousLimitBytes = prev?.previousLimitBytes,
                     updatedAt = now,
                 )
             }
@@ -679,7 +696,18 @@ class OutlineRepository(
         }
         // Remaining GB only; no limit on the source means no limit here.
         // A failed limit step does NOT fail the move (same as createKey).
-        val remaining = MoveKey.remainingLimitBytes(source.dataLimitBytes, source.trafficBytes)
+        // v1.0.13: a DISABLED key moves disabled — its target limit is 0
+        // and the REMAINING plan limit (remembered limit minus used)
+        // travels as the remembered limit, so enabling it on the target
+        // restores the remaining GB, not the full plan.
+        val planLimit = if (source.isDisabled) source.previousLimitBytes else source.dataLimitBytes
+        val remaining = if (source.isDisabled) 0L
+        else MoveKey.remainingLimitBytes(source.dataLimitBytes, source.trafficBytes)
+        val targetPreviousLimit = if (source.isDisabled) {
+            MoveKey.remainingLimitBytes(planLimit, source.trafficBytes)
+        } else {
+            null
+        }
         if (remaining != null) {
             runCatching { api.setDataLimit(targetApiUrl, targetMode, created.id, remaining) }
         }
@@ -710,6 +738,10 @@ class OutlineRepository(
                 isTelegram = source.isTelegram,
                 isViber = source.isViber,
                 movedFromServer = sourceDisplayName,
+                // v1.0.13: a disabled key stays disabled on the target,
+                // with the remaining plan limit remembered for enable.
+                isDisabled = source.isDisabled,
+                previousLimitBytes = targetPreviousLimit,
             ),
         )
         // Only now, with the target key in place, delete the source.
@@ -745,11 +777,73 @@ class OutlineRepository(
             }
         }
 
+    /**
+     * v1.0.13: enable / disable a key. The Outline Management API has
+     * NO enable/disable endpoint, so disable is implemented as a 0-byte
+     * server data limit (a 0-byte limit blocks the key) and enable
+     * restores the limit remembered at disable time — or DELETEs the
+     * limit when the key had none. The disabled state + remembered
+     * limit live in the local DB and travel in the v2 backup, so a
+     * restore keeps disabled keys disabled. Disabling is NOT a sale
+     * change: no sale row is touched. Returns false when the server
+     * call fails (local state is then untouched); a no-op flip (already
+     * in the requested state) returns true.
+     */
+    suspend fun setKeyDisabled(serverId: String, keyId: String, disabled: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val entity = db.serverDao().getById(serverId) ?: return@withContext false
+            val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext false
+            val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId }
+                ?: return@withContext false
+            if (key.isDisabled == disabled) return@withContext true
+            val mode = trustModeFor(entity)
+            try {
+                if (disabled) {
+                    api.setDataLimit(apiUrl, mode, keyId, 0L)
+                    db.keyDao().upsert(
+                        key.copy(
+                            isDisabled = true,
+                            previousLimitBytes = key.dataLimitBytes,
+                            dataLimitBytes = 0L,
+                        ),
+                    )
+                } else {
+                    val previous = key.previousLimitBytes
+                    if (previous != null) api.setDataLimit(apiUrl, mode, keyId, previous)
+                    else api.removeDataLimit(apiUrl, mode, keyId)
+                    db.keyDao().upsert(
+                        key.copy(
+                            isDisabled = false,
+                            previousLimitBytes = null,
+                            dataLimitBytes = previous,
+                        ),
+                    )
+                }
+                // One refresh after, so traffic + the server limit are
+                // re-read; refresh preserves the disabled state (above).
+                refreshServer(serverId)
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+
     /** Set a GB limit (decimal GB) on the server, or remove it when [gb] is null. */
     suspend fun setDataLimit(serverId: String, keyId: String, gb: Long?): Boolean =
         withContext(Dispatchers.IO) {
             val entity = db.serverDao().getById(serverId) ?: return@withContext false
             val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext false
+            // v1.0.13: a disabled key's server limit stays 0 — an Edit
+            // (or a renewal) only changes the REMEMBERED limit, so
+            // enabling later restores the edited plan instead of
+            // silently switching the key back on.
+            val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId }
+            if (key?.isDisabled == true) {
+                db.keyDao().upsert(
+                    key.copy(previousLimitBytes = gb?.let { UsageFormat.gbToBytes(it) }),
+                )
+                return@withContext true
+            }
             try {
                 if (gb == null) api.removeDataLimit(apiUrl, trustModeFor(entity), keyId)
                 else api.setDataLimit(apiUrl, trustModeFor(entity), keyId, UsageFormat.gbToBytes(gb))
@@ -848,6 +942,10 @@ class OutlineRepository(
             keys += BackupCodec.FullBackupKey(
                 name = key.name,
                 password = password,
+                // v1.0.13: a disabled key's dataLimitBytes IS 0 here (the
+                // actual server limit) — the remembered plan limit rides
+                // in previousLimitBytes, and isDisabled says why the
+                // limit is 0. Restore recreates it with limit 0.
                 dataLimitBytes = key.dataLimitBytes,
                 expiresAtEpochMs = key.expiresAtEpochMs,
                 isCredit = key.isCredit,
@@ -860,6 +958,8 @@ class OutlineRepository(
                 dontCount = key.dontCount,
                 isTelegram = key.isTelegram,
                 isViber = key.isViber,
+                isDisabled = key.isDisabled,
+                previousLimitBytes = key.previousLimitBytes,
             )
         }
         // v1.0.9: this server's sales ledger travels inside its own
@@ -937,6 +1037,28 @@ class OutlineRepository(
         val failedServers: Int,
         val failedKeys: Int,
     )
+
+    /**
+     * v1.0.13: apply a backup key's disabled state after its server-side
+     * limit is in place (called on all three restore paths). The server
+     * limit already carries the disabled state (0 when disabled), but
+     * the local flag + remembered limit are what let the key be enabled
+     * again later. Unconditional: an old backup without the fields
+     * restores as enabled (isDisabled=false, no remembered limit).
+     */
+    private suspend fun applyRestoredDisabledState(
+        serverId: String,
+        keyId: String,
+        isDisabled: Boolean,
+        previousLimitBytes: Long?,
+    ) {
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
+        if (key.isDisabled != isDisabled || key.previousLimitBytes != previousLimitBytes) {
+            db.keyDao().upsert(
+                key.copy(isDisabled = isDisabled, previousLimitBytes = previousLimitBytes),
+            )
+        }
+    }
 
     /**
      * Restore a FULL (v2) backup (v1.0.3). For each backup server: reuse the
@@ -1069,6 +1191,15 @@ class OutlineRepository(
                                         ),
                                     )
                                 }
+                                // v1.0.13: a disabled backup key is
+                                // recreated with server limit 0 (above) —
+                                // keep it disabled with its remembered
+                                // limit so it can be enabled later.
+                                applyRestoredDisabledState(
+                                    serverId, created.id,
+                                    action.backup.isDisabled,
+                                    action.backup.previousLimitBytes,
+                                )
                                 keysCreated++
                             } catch (e: Exception) {
                                 failedKeys++
@@ -1099,6 +1230,14 @@ class OutlineRepository(
                                     isTelegram = action.backup.isTelegram,
                                     isViber = action.backup.isViber,
                                 )
+                                // v1.0.13: the limit above is already 0
+                                // for a disabled backup key (or restored
+                                // for an enabled one) — sync the flag.
+                                applyRestoredDisabledState(
+                                    serverId, action.keyId,
+                                    action.backup.isDisabled,
+                                    action.backup.previousLimitBytes,
+                                )
                                 keysUpdated++
                             } catch (e: Exception) {
                                 failedKeys++
@@ -1118,6 +1257,15 @@ class OutlineRepository(
                                 dontCount = action.backup.dontCount,
                                 isTelegram = action.backup.isTelegram,
                                 isViber = action.backup.isViber,
+                            )
+                            // v1.0.13: name + limit already match — the
+                            // disabled flag is the only thing left to sync
+                            // (e.g. a disabled backup key whose server
+                            // copy is already at limit 0).
+                            applyRestoredDisabledState(
+                                serverId, action.keyId,
+                                action.backup.isDisabled,
+                                action.backup.previousLimitBytes,
                             )
                             keysSkipped++
                         }

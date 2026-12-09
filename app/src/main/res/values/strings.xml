@@ -258,6 +258,9 @@
     <string name="update_later">Later</string>
     <string name="update_download_failed">Download failed. Please try again.</string>
     <string name="update_check_failed">Could not check for updates. Please try again.</string>
+    <!-- v1.0.13: update banner + no-asset message -->
+    <string name="update_banner">Update available — %1$s</string>
+    <string name="update_ready_no_asset">Update %1$s is ready, but the download file is not attached yet</string>
     <!-- v1.0.9 -->
     <string name="enter_gb">Enter GB</string>
     <string name="credit_one_line">Credit - customer pays later</string>
@@ -280,4 +283,9 @@
     <string name="no_sales_today">No sales yet today</string>
     <string name="no_credit_waiting">No credit waiting</string>
     <string name="today_sales_totals">Today: %1$s • %2$s</string>
+    <!-- v1.0.13 -->
+    <string name="disable_key">Disable key</string>
+    <string name="enable_key">Enable key</string>
+    <string name="key_disabled">Key disabled</string>
+    <string name="key_enabled">Key enabled</string>
 </resources>

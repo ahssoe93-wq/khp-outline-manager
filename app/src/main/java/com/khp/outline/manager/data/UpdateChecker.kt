@@ -38,7 +38,13 @@ class UpdateChecker(
             .build()
     }
 
-    /** The newest release on GitHub, or null on any failure. */
+    /**
+     * The newest release on GitHub, or null on any failure (offline,
+     * non-200, malformed JSON, missing tag). v1.0.13: a release whose
+     * assets hold NO APK still returns a [AppUpdate.ReleaseInfo] — with
+     * [AppUpdate.ReleaseInfo.apkUrl] null — so the caller can tell
+     * "newer, but no download file yet" apart from a failed check.
+     */
     suspend fun fetchLatest(): AppUpdate.ReleaseInfo? = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()

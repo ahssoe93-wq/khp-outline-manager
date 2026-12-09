@@ -258,6 +258,9 @@
     <string name="update_later">နောက်မှ</string>
     <string name="update_download_failed">ဒေါင်းလုဒ် မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။</string>
     <string name="update_check_failed">အပ်ဒိတ် စစ်ဆေး၍ မရပါ။ ထပ်ကြိုးစားပါ။</string>
+    <!-- v1.0.13: update banner + no-asset message -->
+    <string name="update_banner">အပ်ဒိတ် ရပါပြီ — %1$s</string>
+    <string name="update_ready_no_asset">အပ်ဒိတ် %1$s အဆင်သင့်ဖြစ်ပါပြီ၊ ဒါပေမယ့် ဒေါင်းလုဒ်ဖိုင် တွဲမထားသေးပါ</string>
     <!-- v1.0.9 -->
     <string name="enter_gb">GB ထည့်ပါ</string>
     <string name="credit_one_line">အကြွေး - ဝယ်သူက နောက်မှ ပေးမည်</string>
@@ -280,4 +283,9 @@
     <string name="no_sales_today">ဒီနေ့ ရောင်းရငွေ မရှိသေးပါ</string>
     <string name="no_credit_waiting">စောင့်နေတဲ့ အကြွေး မရှိပါ</string>
     <string name="today_sales_totals">ယနေ့: %1$s • %2$s</string>
+    <!-- v1.0.13 -->
+    <string name="disable_key">ပိတ်ရန်</string>
+    <string name="enable_key">ဖွင့်ရန်</string>
+    <string name="key_disabled">သော့ ပိတ်ပြီးပါပြီ</string>
+    <string name="key_enabled">သော့ ဖွင့်ပြီးပါပြီ</string>
 </resources>

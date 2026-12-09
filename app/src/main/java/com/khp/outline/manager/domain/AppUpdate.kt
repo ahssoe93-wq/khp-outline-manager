@@ -22,16 +22,60 @@ object AppUpdate {
     data class ReleaseInfo(
         val tag: String,
         val body: String,
-        val apkUrl: String,
+        /**
+         * v1.0.13: null when the release has NO APK asset attached — the
+         * release is still real (tag + versionCode are kept), so the UI
+         * can say so plainly instead of failing with a generic error.
+         */
+        val apkUrl: String?,
         /** versionCode from the release body, or null when the body has none. */
         val versionCode: Int?,
     )
 
     /**
+     * v1.0.13: the outcome of comparing one release against the
+     * installed app — a distinct result for "newer, but no APK attached"
+     * ([NoAsset], carrying the release so the UI can name the version),
+     * never folded into the generic failure path.
+     */
+    sealed interface UpdateDecision {
+        /** A newer release with a downloadable APK. */
+        data class Available(val release: ReleaseInfo) : UpdateDecision
+        /** A newer release whose APK asset is not attached yet. */
+        data class NoAsset(val release: ReleaseInfo) : UpdateDecision
+        /** Same or older — no update. */
+        data object UpToDate : UpdateDecision
+    }
+
+    /**
+     * v1.0.13: decide one release — [Available] when it is newer AND has
+     * an APK, [NoAsset] when it is newer but has none, [UpToDate]
+     * otherwise. The versionCode-in-body rule of [isUpdateAvailable]
+     * still decides "newer" (body versionCode wins over tag semver).
+     */
+    fun decideUpdate(
+        installedVersionCode: Int,
+        installedVersionName: String,
+        release: ReleaseInfo,
+    ): UpdateDecision {
+        if (!isUpdateAvailable(installedVersionCode, installedVersionName, release)) {
+            return UpdateDecision.UpToDate
+        }
+        return if (release.apkUrl == null) {
+            UpdateDecision.NoAsset(release)
+        } else {
+            UpdateDecision.Available(release)
+        }
+    }
+
+    /**
      * Parse the `releases/latest` JSON. Returns null on malformed JSON,
-     * a missing/blank tag_name, or no APK asset. When several assets end
-     * in `.apk`, the one whose name contains the release version wins;
-     * otherwise the first `.apk` asset.
+     * a missing/blank tag_name, or a missing `assets` array. When several
+     * assets end in `.apk`, the one whose name contains the release
+     * version wins; otherwise the first `.apk` asset. v1.0.13: a release
+     * with NO `.apk` asset still parses — [ReleaseInfo.apkUrl] is null —
+     * so the caller can report "ready, but no download file yet"
+     * instead of a generic failure.
      */
     fun parseLatestRelease(json: String): ReleaseInfo? {
         val root = try {
@@ -57,7 +101,7 @@ object AppUpdate {
                 break
             }
         }
-        val apkUrl = versionedApkUrl ?: firstApkUrl ?: return null
+        val apkUrl = versionedApkUrl ?: firstApkUrl
         val body = root.optString("body", "")
         return ReleaseInfo(tag, body, apkUrl, extractVersionCode(body))
     }

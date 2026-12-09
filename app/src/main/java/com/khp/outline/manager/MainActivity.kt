@@ -74,6 +74,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -89,6 +90,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -116,6 +118,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -275,6 +278,8 @@ private sealed interface Dialog {
     data class ChangeServer(val row: KeyRow) : Dialog
     /** v1.0.8: in-app update prompt for a newer release. */
     data class UpdateAvailable(val release: AppUpdate.ReleaseInfo) : Dialog
+    /** v1.0.13: a newer release exists, but its APK is not attached yet. */
+    data class UpdateNoAsset(val release: AppUpdate.ReleaseInfo) : Dialog
     /** v1.0.7: bulk delete of expired keys (count shown first). */
     data class DeleteExpired(val serverId: String, val count: Int) : Dialog
 }
@@ -345,13 +350,21 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
         }
     }
 
-    // v1.0.8: automatic update check — once per launch, throttled to once
-    // a day by the ViewModel; silent unless a newer version is found, and
-    // it never interrupts an open dialog.
+    // v1.0.8: automatic update check — on EVERY launch (v1.0.13: the
+    // once-a-day throttle is gone), silent unless a newer version is
+    // found, and it never interrupts an open dialog. A newer release
+    // with no APK asset shows the plain no-asset dialog instead of a
+    // generic failure. The banner state is set by the ViewModel itself.
     LaunchedEffect(Unit) {
         vm.checkForUpdate(manual = false) { result ->
-            if (result is UpdateCheckResult.Available && dialog == Dialog.None) {
-                dialog = Dialog.UpdateAvailable(result.release)
+            when (result) {
+                is UpdateCheckResult.Available -> {
+                    if (dialog == Dialog.None) dialog = Dialog.UpdateAvailable(result.release)
+                }
+                is UpdateCheckResult.NoAsset -> {
+                    if (dialog == Dialog.None) dialog = Dialog.UpdateNoAsset(result.release)
+                }
+                else -> Unit
             }
         }
     }
@@ -412,6 +425,9 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     val onDeleteKey: (KeyRow) -> Unit = { row -> dialog = Dialog.DeleteKey(row) }
     val onQrKey: (KeyRow) -> Unit = { row -> dialog = Dialog.QrKey(row) }
     val onChangeServer: (KeyRow) -> Unit = { row -> dialog = Dialog.ChangeServer(row) }
+    // v1.0.13: enable/disable from the key menu — flips the key on/off
+    // (server limit 0 / restore remembered limit) with a toast.
+    val onToggleKey: (KeyRow) -> Unit = { row -> vm.toggleKeyDisabled(row) }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -451,6 +467,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 hideExpired = vm.hideExpired.collectAsState().value,
                 onToggleHideExpired = { vm.setHideExpired(it) },
                 onUpdateAvailable = { release -> dialog = Dialog.UpdateAvailable(release) },
+                onUpdateNoAsset = { release -> dialog = Dialog.UpdateNoAsset(release) },
             )
             showDailySales -> DailySalesScreen(
                 vm = vm,
@@ -475,6 +492,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onDeleteKey = onDeleteKey,
                 onQrKey = onQrKey,
                 onChangeServer = onChangeServer,
+                onToggleKey = onToggleKey,
             )
             else -> {
                 val serverId = selectedServerId!!
@@ -491,7 +509,9 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     onDeleteKey = onDeleteKey,
                     onQrKey = onQrKey,
                     onChangeServer = onChangeServer,
+                    onToggleKey = onToggleKey,
                     onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(serverId, count) },
+                    onShowUpdate = { release -> dialog = Dialog.UpdateAvailable(release) },
                 )
             }
         }
@@ -627,6 +647,10 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             onDismiss = { dialog = Dialog.None },
             onUpdate = { vm.downloadUpdate(d.release) },
             onCloseAfterFailure = { vm.resetUpdateDownload(); dialog = Dialog.None },
+        )
+        is Dialog.UpdateNoAsset -> UpdateNoAssetDialog(
+            release = d.release,
+            onDismiss = { dialog = Dialog.None },
         )
         Dialog.None -> Unit
     }
@@ -843,6 +867,7 @@ private fun ServersScreen(
     onDeleteKey: (KeyRow) -> Unit,
     onQrKey: (KeyRow) -> Unit,
     onChangeServer: (KeyRow) -> Unit,
+    onToggleKey: (KeyRow) -> Unit,
 ) {
     val servers by vm.servers.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
@@ -850,6 +875,17 @@ private fun ServersScreen(
     val isRefreshing by vm.isRefreshing.collectAsState()
     val query by vm.searchQuery.collectAsState()
     var searchResults by remember { mutableStateOf<List<KeyRow>>(emptyList()) }
+    // v1.0.13: the search list shares the always-visible circles, so it
+    // shares selection too — keyed "serverId/keyId" because key ids are
+    // only unique per server. Back / Cancel exits without deleting.
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteSelected by remember { mutableStateOf(false) }
+    fun exitSelection() {
+        selectionMode = false
+        selectedKeys = emptySet()
+    }
+    BackHandler(enabled = selectionMode) { exitSelection() }
 
     // v1.0.7: TG/VB flags + usage alerts, looked up from the cached keys.
     val entityById = remember(allKeys) { allKeys.associateBy { it.serverId + "/" + it.keyId } }
@@ -884,13 +920,49 @@ private fun ServersScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = onAddServer,
-                containerColor = KhpColors.Lime,
-                contentColor = Color.Black,
-                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                text = { Text(stringResource(R.string.add_server), fontWeight = FontWeight.Bold) },
-            )
+            // v1.0.13: the selection bar replaces the FAB in selection mode.
+            if (!selectionMode) {
+                ExtendedFloatingActionButton(
+                    onClick = onAddServer,
+                    containerColor = KhpColors.Lime,
+                    contentColor = Color.Black,
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text(stringResource(R.string.add_server), fontWeight = FontWeight.Bold) },
+                )
+            }
+        },
+        bottomBar = {
+            // v1.0.13: selection bar — same as the key list ("N selected"
+            // + Cancel + red Delete); Delete groups by server because a
+            // search spans servers.
+            if (selectionMode) {
+                Column(modifier = Modifier.fillMaxWidth().background(KhpColors.Surface)) {
+                    HorizontalDivider(color = KhpColors.SurfaceHigh)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = pluralStringResource(R.plurals.keys_selected, selectedKeys.size, selectedKeys.size),
+                            fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        OutlinedButton(onClick = { exitSelection() }) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { showDeleteSelected = true },
+                            enabled = selectedKeys.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = KhpColors.Red, contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(stringResource(R.string.delete), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
@@ -908,6 +980,18 @@ private fun ServersScreen(
                                 row = row,
                                 highlighted = false,
                                 showServer = true,
+                                selectionMode = selectionMode,
+                                selected = selectedKeys.contains(row.serverId + "/" + row.keyId),
+                                onToggleSelect = {
+                                    selectedKeys = toggleSelection(
+                                        selectedKeys, row.serverId + "/" + row.keyId,
+                                    )
+                                },
+                                onSelectKey = {
+                                    selectionMode = true
+                                    selectedKeys = setOf(row.serverId + "/" + row.keyId)
+                                },
+                                onToggleDisabled = { onToggleKey(row) },
                                 onCopy = { onCopyKey(row) },
                                 onQr = { onQrKey(row) },
                                 onEdit = { onEditKey(row) },
@@ -938,6 +1022,28 @@ private fun ServersScreen(
                 }
             }
         }
+    }
+    // v1.0.13: bulk-delete confirm — deletes exactly the selected keys,
+    // grouped by server (one deleteKeys call per server, one refresh
+    // each); Cancel / dismiss deletes nothing.
+    if (showDeleteSelected) {
+        ConfirmDialog(
+            titleRes = R.string.delete_keys,
+            bodyText = stringResource(R.string.delete_selected_confirm, selectedKeys.size),
+            confirmRes = R.string.delete,
+            onDismiss = { showDeleteSelected = false },
+            onConfirm = {
+                val toDelete = selectedKeys.toList()
+                showDeleteSelected = false
+                exitSelection()
+                val byServer = searchResults
+                    .filter { toDelete.contains(it.serverId + "/" + it.keyId) }
+                    .groupBy { it.serverId }
+                for ((serverId, rows) in byServer) {
+                    vm.deleteKeys(serverId, rows.map { it.keyId })
+                }
+            },
+        )
     }
 }
 
@@ -1336,7 +1442,10 @@ private fun KeysScreen(
     onDeleteKey: (KeyRow) -> Unit,
     onQrKey: (KeyRow) -> Unit,
     onChangeServer: (KeyRow) -> Unit,
+    onToggleKey: (KeyRow) -> Unit,
     onDeleteExpired: (Int) -> Unit,
+    /** v1.0.13: open the update dialog for the banner's Update button. */
+    onShowUpdate: (AppUpdate.ReleaseInfo) -> Unit,
 ) {
     val servers by vm.servers.collectAsState()
     val server = servers.firstOrNull { it.id == serverId }
@@ -1355,6 +1464,10 @@ private fun KeysScreen(
     var showCreditDialog by remember { mutableStateOf(false) }
     val reachable by vm.serverReachable.collectAsState()
     var menuOpen by remember { mutableStateOf(false) }
+    // v1.0.13: persistent update banner — shown while a downloadable
+    // update is known and not dismissed this launch.
+    val availableUpdate by vm.availableUpdate.collectAsState()
+    val updateBannerDismissed by vm.updateBannerDismissed.collectAsState()
     // v1.0.12: bulk select + delete — entered from the top ⋮ menu.
     var selectionMode by remember { mutableStateOf(false) }
     var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -1549,6 +1662,20 @@ private fun KeysScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
+            // v1.0.13: update banner — top of the screen content, above
+            // the search field and the list; the list scrolls under it.
+            if (isUpdateBannerVisible(availableUpdate, updateBannerDismissed)) {
+                val release = availableUpdate!!
+                UpdateBanner(
+                    release = release,
+                    onUpdate = {
+                        vm.downloadUpdate(release)
+                        onShowUpdate(release)
+                    },
+                    onDismiss = { vm.dismissUpdateBanner() },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             if (isRefreshing) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth(),
@@ -1651,6 +1778,11 @@ private fun KeysScreen(
                             selectionMode = selectionMode,
                             selected = selectedKeys.contains(row.keyId),
                             onToggleSelect = { selectedKeys = toggleSelection(selectedKeys, row.keyId) },
+                            // v1.0.13: the circle is always visible — tap
+                            // it to enter selection mode with this key
+                            // selected (in selection mode it toggles).
+                            onSelectKey = { selectionMode = true; selectedKeys = setOf(row.keyId) },
+                            onToggleDisabled = { onToggleKey(row) },
                             onCopy = { onCopyKey(row) },
                             onQr = { onQrKey(row) },
                             onEdit = { onEditKey(row) },
@@ -2087,12 +2219,20 @@ private fun KeyRowCard(
     selectionMode: Boolean = false,
     selected: Boolean = false,
     onToggleSelect: () -> Unit = {},
+    // v1.0.13: the circle is ALWAYS visible (see below) — tapping it
+    // enters selection mode with this key selected. The menu toggle
+    // flips the key on/off (server limit 0 / restore remembered limit).
+    onSelectKey: () -> Unit = {},
+    onToggleDisabled: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // v1.0.7: display name carries the expiry tag.
     val displayName = remember(row.displayName, row.expiresAtEpochMs) {
         SsLink.displayName(row.displayName, row.expiresAtEpochMs)
     }
+    // v1.0.13: tapping the circle selects; the inner clickable consumes
+    // the tap, so the card's own onClick (menu / toggle) does not fire.
+    val onCircleClick: () -> Unit = { if (selectionMode) onToggleSelect() else onSelectKey() }
     Card(
         modifier = Modifier.fillMaxWidth().combinedClickable(
             onClick = { if (selectionMode) onToggleSelect() else menuOpen = true },
@@ -2106,14 +2246,18 @@ private fun KeyRowCard(
         colors = CardDefaults.cardColors(
             containerColor = if (highlighted) {
                 if (KhpColors.dark) Color(0xFF2E3B12) else Color(0xFFE9F7C9)
+            } else if (row.isDisabled) {
+                // v1.0.13: a disabled key reads dimmed at a glance —
+                // darker fill than a normal card, in both themes.
+                if (KhpColors.dark) Color(0xFF141414) else KhpColors.SurfaceHigh
             } else {
                 KhpColors.Surface
             },
         ),
     ) {
-        // v1.0.12: in selection mode the checkbox sits at the left and
-        // the whole card body shifts right (approved sample
-        // v1012-bulkdelete-sample.png).
+        // v1.0.13: the checkbox sits at the left of every card, all the
+        // time (approved sample v1012-alwayscircle-sample.png) — the
+        // body is laid out next to it; see the Row below.
         val cardBody: @Composable () -> Unit = {
             // v1.0.11: pills sit in FIXED slots, right-aligned as a group,
             // so they line up top-to-bottom across cards: slot 1 = TG/VB,
@@ -2126,6 +2270,9 @@ private fun KeyRowCard(
                     text = displayName,
                     fontSize = 16.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    // v1.0.13: a disabled key's name is grey, like its
+                    // usage line already is.
+                    color = if (row.isDisabled) KhpColors.OnSurfaceMuted else KhpColors.OnBackground,
                     modifier = Modifier.weight(1f),
                 )
                 val isUnpaidCredit = row.isCredit && row.paidAtEpochMs == null
@@ -2165,8 +2312,13 @@ private fun KeyRowCard(
                 Spacer(Modifier.height(6.dp))
                 val used = row.trafficBytes ?: 0L
                 val limit = row.dataLimitBytes!!
-                val ratio = (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                // v1.0.13: guard a 0 limit (a key whose limit was set to
+                // 0 outside the app — disabled keys show their
+                // remembered limit instead, so they never reach this).
+                // Without it used/limit is NaN and the bar misbehaves.
+                val ratio = if (limit > 0) (used.toDouble() / limit.toDouble()).coerceIn(0.0, 1.0).toFloat() else 0f
                 val barColor = when {
+                    limit <= 0 -> KhpColors.OnSurfaceMuted
                     used >= limit -> KhpColors.Red
                     used * 10 >= limit * 9 -> KhpColors.Amber
                     else -> KhpColors.Lime
@@ -2248,27 +2400,35 @@ private fun KeyRowCard(
                 Text(text = row.serverName, color = KhpColors.OnSurfaceMuted, fontSize = 13.sp)
             }
         }
-        if (selectionMode) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Top,
+        // v1.0.13: the small 16dp circle sits at the left of EVERY card,
+        // ALL the time (approved sample v1012-alwayscircle-sample.png).
+        // The visible circle stays 16dp; its tap target is a 28dp box so
+        // the tiny circle is still hittable, and the card body starts
+        // where it did in v1.0.12 selection mode (36dp from the edge).
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 0.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(
+                modifier = Modifier.size(28.dp).clickable(onClick = onCircleClick),
+                contentAlignment = Alignment.Center,
             ) {
                 SelectionCheckbox(selected = selected, modifier = Modifier.padding(top = 2.dp))
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) { cardBody() }
             }
-        } else {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) { cardBody() }
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) { cardBody() }
         }
     }
     if (menuOpen) {
         KeyMenuDialog(
             displayName = displayName,
+            isDisabled = row.isDisabled,
             onDismiss = { menuOpen = false },
             onCopy = { menuOpen = false; onCopy() },
             onQr = { menuOpen = false; onQr() },
             onEdit = { menuOpen = false; onEdit() },
             onChangeServer = { menuOpen = false; onChangeServer() },
+            onToggleDisabled = { menuOpen = false; onToggleDisabled() },
             onDelete = { menuOpen = false; onDelete() },
         )
     }
@@ -2334,7 +2494,10 @@ private fun CreditBadge() {
 }
 
 /** v1.0.7: the key's centered menu card — Copy / QR / Edit / Delete.
- *  v1.0.8: 'Change server' sits between Edit and Delete. */
+ *  v1.0.8: 'Change server' sits between Edit and Delete.
+ *  v1.0.13: 'Disable key' / 'Enable key' sits between Change server and
+ *  Delete (approved sample v1012-menu-toggle-sample.png). No switch on
+ *  the card — the card-toggle design was shown and rejected. */
 @Composable
 private fun KeyMenuDialog(
     displayName: String,
@@ -2344,6 +2507,8 @@ private fun KeyMenuDialog(
     onEdit: () -> Unit,
     onChangeServer: () -> Unit,
     onDelete: () -> Unit,
+    isDisabled: Boolean = false,
+    onToggleDisabled: () -> Unit = {},
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -2366,6 +2531,11 @@ private fun KeyMenuDialog(
                 MenuRow(text = stringResource(R.string.qr_code_label), textColor = KhpColors.OnBackground, onClick = onQr)
                 MenuRow(text = stringResource(R.string.edit_key_label), textColor = KhpColors.OnBackground, onClick = onEdit)
                 MenuRow(text = stringResource(R.string.change_server_label), textColor = KhpColors.OnBackground, onClick = onChangeServer)
+                MenuRow(
+                    text = stringResource(if (isDisabled) R.string.enable_key else R.string.disable_key),
+                    textColor = KhpColors.OnBackground,
+                    onClick = onToggleDisabled,
+                )
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDelete)
             }
         }
@@ -2644,7 +2814,11 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
  *    tagged link (#Name_Exp_D_M_YYYY).
  *  - NO Custom time UI anywhere: expiry is night 12:00 of the chosen
  *    date (presets too). The date field opens a calendar DatePicker.
- *  - Don't-count + TG / VIBER boxes under Credit, no subtexts. */
+ *  - Don't-count + TG / VIBER boxes under Credit, no subtexts.
+ *  v1.0.13: compact so EVERYTHING fits one screen with NO scroll
+ *  (sample v1013-addkey-fit-sample.png) — ~40dp preset rows, Custom GB
+ *  + Custom price on ONE row, 48dp fields, tight gaps, compact
+ *  checkbox rows. Nothing removed, no behaviour changed. */
 @Composable
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val context = LocalContext.current
@@ -2707,12 +2881,11 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         title = { Text(stringResource(R.string.add_key_title), fontWeight = FontWeight.Bold) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; errorRes = null },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
                     label = { Text(stringResource(R.string.key_name) + " *") },
                     placeholder = { Text(stringResource(R.string.key_name)) },
                     singleLine = true,
@@ -2723,41 +2896,53 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                         preset = preset,
                         selected = selectedPreset == preset,
                         enabled = !presetsDisabled,
+                        compact = true,
                         onClick = {
                             selectedPreset = if (selectedPreset == preset) null else preset
                         },
                     )
                 }
-                TextButton(onClick = onEditPresets, contentPadding = PaddingValues(0.dp)) {
+                TextButton(
+                    onClick = onEditPresets,
+                    modifier = Modifier.height(28.dp),
+                    contentPadding = PaddingValues(0.dp),
+                ) {
                     Text(stringResource(R.string.edit_presets), color = KhpColors.Lime)
                 }
                 Text(stringResource(R.string.custom), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                OutlinedTextField(
-                    value = customGb,
-                    onValueChange = { customGb = it.filter { c -> c.isDigit() } },
-                    modifier = Modifier.fillMaxWidth().onFocusChanged { gbFocused = it.isFocused },
-                    label = { Text(stringResource(R.string.custom_gb)) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    enabled = !customDisabled,
-                )
+                // v1.0.13: Custom GB + Custom price share ONE row (half
+                // width each) — saves a whole field height.
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = customGb,
+                        onValueChange = { customGb = it.filter { c -> c.isDigit() } },
+                        modifier = Modifier.weight(1f).height(48.dp).onFocusChanged { gbFocused = it.isFocused },
+                        label = { Text(stringResource(R.string.custom_gb)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        enabled = !customDisabled,
+                    )
+                    OutlinedTextField(
+                        value = customPrice,
+                        onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
+                        modifier = Modifier.weight(1f).height(48.dp).onFocusChanged { priceFocused = it.isFocused },
+                        label = { Text(stringResource(R.string.custom_price)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        enabled = !customDisabled,
+                    )
+                }
                 DatePickerField(
                     dateMs = customDateMs,
                     enabled = !customDisabled,
                     onDatePicked = { customDateMs = it },
-                )
-                OutlinedTextField(
-                    value = customPrice,
-                    onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
-                    modifier = Modifier.fillMaxWidth().onFocusChanged { priceFocused = it.isFocused },
-                    label = { Text(stringResource(R.string.custom_price)) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    enabled = !customDisabled,
+                    compact = true,
                 )
                 // v1.0.9: Credit on ONE line — "Credit - customer pays later".
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = isCredit, onCheckedChange = { isCredit = it })
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        Checkbox(checked = isCredit, onCheckedChange = { isCredit = it })
+                    }
                     Text(stringResource(R.string.credit_one_line), fontSize = 14.sp)
                 }
                 CheckBoxCard(
@@ -2765,6 +2950,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     onCheckedChange = { dontCount = it },
                     label = stringResource(R.string.dont_count),
                     modifier = Modifier.fillMaxWidth(),
+                    compact = true,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CheckBoxCard(
@@ -2772,12 +2958,14 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                         onCheckedChange = { isTelegram = it },
                         label = "TG",
                         modifier = Modifier.weight(1f),
+                        compact = true,
                     )
                     CheckBoxCard(
                         checked = isViber,
                         onCheckedChange = { isViber = it },
                         label = stringResource(R.string.viber),
                         modifier = Modifier.weight(1f),
+                        compact = true,
                     )
                 }
                 if (errorRes != null) {
@@ -2797,22 +2985,32 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
     )
 }
 
-/** v1.0.7: bordered checkbox box (Don't-count / TG / VIBER). */
+/** v1.0.7: bordered checkbox box (Don't-count / TG / VIBER). v1.0.13
+ *  [compact] is the Add-key one-screen layout: the Checkbox drops its
+ *  48dp minimum touch target (18dp box) and the row padding tightens —
+ *  the Edit-key dialog keeps the roomy default. */
 @Composable
 private fun CheckBoxCard(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     label: String,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     Row(
         modifier = modifier
             .border(1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(8.dp))
             .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = if (compact) 2.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        if (compact) {
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+            }
+        } else {
+            Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        }
         Text(label, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -2829,12 +3027,16 @@ private fun DatePickerField(
     dateMs: Long?,
     enabled: Boolean,
     onDatePicked: (Long) -> Unit,
+    /** v1.0.13: 48dp field for the Add-key one-screen layout. */
+    compact: Boolean = false,
 ) {
     var showPicker by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = dateMs?.let { ExpiryInput.formatDateDdMmYyyy(it) } ?: "",
         onValueChange = {},
-        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled) { showPicker = true },
+        modifier = Modifier.fillMaxWidth()
+            .let { if (compact) it.height(48.dp) else it }
+            .clickable(enabled = enabled) { showPicker = true },
         label = { Text(stringResource(R.string.custom_expiry_date)) },
         placeholder = { Text("dd/mm/yyyy") },
         trailingIcon = {
@@ -2881,11 +3083,15 @@ private fun localMidnightOfUtcDate(utcMs: Long): Long {
     }.timeInMillis
 }
 
+/** v1.0.7: preset row — v1.0.13 [compact] is the Add-key one-screen
+ *  layout (~40dp rows: 15sp text, 8dp vertical padding). The Edit-key
+ *  dialog keeps the roomy default. */
 @Composable
 private fun PresetRow(
     preset: KeyPreset,
     selected: Boolean = false,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     Row(
@@ -2904,12 +3110,13 @@ private fun PresetRow(
             )
             .clickable(enabled = enabled, onClick = onClick)
             .alpha(if (enabled) 1f else 0.4f)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = "${preset.months}M • ${preset.gb} GB",
             fontWeight = FontWeight.Bold,
+            fontSize = if (compact) 15.sp else 16.sp,
             color = if (selected) Color.Black else KhpColors.OnBackground,
             modifier = Modifier.weight(1f),
         )
@@ -2917,6 +3124,7 @@ private fun PresetRow(
             text = "${UsageFormat.formatKs(preset.priceKs)} Ks",
             color = if (selected) Color.Black else KhpColors.Lime,
             fontWeight = FontWeight.Bold,
+            fontSize = if (compact) 15.sp else 16.sp,
         )
     }
 }
@@ -3291,6 +3499,84 @@ private fun UpdateDialog(
     )
 }
 
+/** v1.0.13: a newer release exists, but its APK asset is not attached
+ *  yet — say so plainly, with no Update button and no generic failure
+ *  message. One Close button; the check runs again on the next launch. */
+@Composable
+private fun UpdateNoAssetDialog(
+    release: AppUpdate.ReleaseInfo,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(R.string.update_title),
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Text(
+                stringResource(R.string.update_ready_no_asset, release.tag),
+                fontSize = 14.sp,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
+        },
+    )
+}
+
+/**
+ * v1.0.13: persistent update banner at the top of the key screen — lime
+ * bar, "Update available — vX.Y.Z", an Update button and a dismiss ✕.
+ * Update starts the existing download/install flow (download + the
+ * update dialog showing its progress); ✕ hides the banner until the
+ * next launch. The banner sits above the list in the normal column, so
+ * the list scrolls under it like any other header row.
+ */
+@Composable
+private fun UpdateBanner(
+    release: AppUpdate.ReleaseInfo,
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(KhpColors.Lime, RoundedCornerShape(8.dp))
+            .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.update_banner, release.tag),
+            color = Color.Black,
+            fontWeight = FontWeight.Bold,
+            fontSize = 14.sp,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onUpdate,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+        ) {
+            Text(
+                stringResource(R.string.update_update),
+                color = Color.Black,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+            )
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = null,
+                tint = Color.Black,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
 /** v1.0.7: the server's CENTERED long-press card (sample
  *  v107-server-pin-sample.png) — rows in this exact order: Copy API URL /
  *  Edit Server / Rename / Pin (or Unpin when pinned) / Backup &amp; restore
@@ -3591,6 +3877,8 @@ private fun SettingsScreen(
     hideExpired: Boolean,
     onToggleHideExpired: (Boolean) -> Unit,
     onUpdateAvailable: (AppUpdate.ReleaseInfo) -> Unit,
+    /** v1.0.13: a manual check that finds a newer release with no APK. */
+    onUpdateNoAsset: (AppUpdate.ReleaseInfo) -> Unit,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as App
@@ -3778,6 +4066,7 @@ private fun SettingsScreen(
                         checkingUpdate = false
                         when (result) {
                             is UpdateCheckResult.Available -> onUpdateAvailable(result.release)
+                            is UpdateCheckResult.NoAsset -> onUpdateNoAsset(result.release)
                             UpdateCheckResult.UpToDate -> Toast.makeText(
                                 context,
                                 context.getString(R.string.update_latest),

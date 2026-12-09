@@ -72,9 +72,22 @@ class AppUpdateTest {
     }
 
     @Test
-    fun `parse returns null when no apk asset`() {
+    fun `parse keeps the release with null apkUrl when no apk asset`() {
+        // v1.0.13: a release with no APK is NOT a parse failure — the tag
+        // and versionCode are kept so the UI can say the download file
+        // is not attached yet, instead of a generic failure.
         val json = releaseJson(assets = """[{"name": "notes.txt", "browser_download_url": "https://example.com/notes.txt"}]""")
-        assertNull(AppUpdate.parseLatestRelease(json))
+        val release = AppUpdate.parseLatestRelease(json)
+        assertEquals("v1.0.8", release?.tag)
+        assertEquals(9, release?.versionCode)
+        assertNull(release?.apkUrl)
+    }
+
+    @Test
+    fun `parse keeps the release with null apkUrl when assets are empty`() {
+        val release = AppUpdate.parseLatestRelease(releaseJson(assets = "[]"))
+        assertEquals("v1.0.8", release?.tag)
+        assertNull(release?.apkUrl)
     }
 
     @Test

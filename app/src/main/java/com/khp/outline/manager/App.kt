@@ -9,6 +9,7 @@ import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.MIGRATION_1_2
 import com.khp.outline.manager.data.MIGRATION_2_3
 import com.khp.outline.manager.data.MIGRATION_3_4
+import com.khp.outline.manager.data.MIGRATION_4_5
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.domain.SharedPrefsRecentUseStore
 import com.khp.outline.manager.repository.OutlineRepository
@@ -20,7 +21,7 @@ class App : Application() {
 
     val db: AppDatabase by lazy {
         Room.databaseBuilder(this, AppDatabase::class.java, "khp-outline-manager.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .fallbackToDestructiveMigration()
             .build()
     }
@@ -82,18 +83,6 @@ class App : Application() {
         fun setHideExpired(app: Application, hide: Boolean) {
             app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
                 .edit().putBoolean("hide_expired", hide).apply()
-        }
-
-        /** v1.0.8: last in-app update check (epoch ms, 0 = never). The
-         *  automatic check runs at most once a day; a manual check also
-         *  refreshes this time. */
-        fun getLastUpdateCheck(app: Application): Long =
-            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
-                .getLong("last_update_check", 0L)
-
-        fun setLastUpdateCheck(app: Application, epochMs: Long) {
-            app.getSharedPreferences("khp_prefs", MODE_PRIVATE)
-                .edit().putLong("last_update_check", epochMs).apply()
         }
     }
 }

@@ -80,6 +80,12 @@ fun toggleSelection(selected: Set<String>, keyId: String): Set<String> =
 fun keysToDelete(selected: Set<String>, rows: List<KeyRow>): List<KeyRow> =
     rows.filter { selected.contains(it.keyId) }
 
+/** v1.0.13: the update banner shows while a downloadable update is
+ *  known and the user has not dismissed it this launch. Dismissal is
+ *  in-memory only — a fresh launch re-checks and shows it again. */
+fun isUpdateBannerVisible(release: AppUpdate.ReleaseInfo?, dismissed: Boolean): Boolean =
+    release != null && !dismissed
+
 /** v1.0.9: GB is provided for Add key — a preset is selected (its GB
  *  counts) or a Custom GB over 0 was typed. Name-only + no GB must not
  *  create a key. */
@@ -120,6 +126,8 @@ data class ToastMsg(val resId: Int, val args: List<Any> = emptyList())
 /** v1.0.8: the outcome of one update check. */
 sealed interface UpdateCheckResult {
     data class Available(val release: AppUpdate.ReleaseInfo) : UpdateCheckResult
+    /** v1.0.13: a newer release exists, but its APK asset is not attached yet. */
+    data class NoAsset(val release: AppUpdate.ReleaseInfo) : UpdateCheckResult
     data object UpToDate : UpdateCheckResult
     data object Offline : UpdateCheckResult
     data object Failed : UpdateCheckResult
@@ -586,6 +594,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * v1.0.13: flip a key on/off from the key menu. Disable = server
+     * data limit 0 (the Outline API has no enable/disable endpoint);
+     * enable = restore the remembered limit, or remove the limit when
+     * the key had none. Local state + the limit live in
+     * [OutlineRepository.setKeyDisabled]. Disabling is not a sale
+     * change — no sales reload. The usage alerts refresh because a
+     * disabled key's 0 limit would otherwise keep a stale near-limit
+     * alert (the alert check itself skips limit-0 keys).
+     */
+    fun toggleKeyDisabled(row: KeyRow) {
+        viewModelScope.launch {
+            val disabling = !row.isDisabled
+            if (repo.setKeyDisabled(row.serverId, row.keyId, disabling)) {
+                _toast.emit(ToastMsg(if (disabling) R.string.key_disabled else R.string.key_enabled))
+            } else {
+                _toast.emit(ToastMsg(R.string.error_generic))
+            }
+            checkUsageAlerts(row.serverId)
+        }
+    }
+
     fun deleteKey(serverId: String, keyId: String) {
         viewModelScope.launch {
             if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
@@ -902,9 +932,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val updateDownloadState: StateFlow<UpdateDownloadState> = _updateDownloadState.asStateFlow()
 
     /**
-     * v1.0.8: check GitHub for a newer release. The automatic check runs
-     * at most ONCE A DAY (last-check epoch in SharedPreferences); a manual
-     * check ignores the throttle and refreshes the last-check time too.
+     * v1.0.13: the newest downloadable release, for the persistent update
+     * banner on the key screen. Set by [checkForUpdate] whenever it finds
+     * one; cleared never — a newer check replaces it, and a fresh launch
+     * re-checks anyway.
+     */
+    private val _availableUpdate = MutableStateFlow<AppUpdate.ReleaseInfo?>(null)
+    val availableUpdate: StateFlow<AppUpdate.ReleaseInfo?> = _availableUpdate.asStateFlow()
+
+    /**
+     * v1.0.13: the banner's ✕ dismiss — in-memory only, so it hides the
+     * banner until the next launch (the every-launch check then shows it
+     * again if the update is still pending).
+     */
+    private val _updateBannerDismissed = MutableStateFlow(false)
+    val updateBannerDismissed: StateFlow<Boolean> = _updateBannerDismissed.asStateFlow()
+
+    /** v1.0.13: record a downloadable update and re-show its banner. */
+    fun setAvailableUpdate(release: AppUpdate.ReleaseInfo) {
+        _availableUpdate.value = release
+        _updateBannerDismissed.value = false
+    }
+
+    /** v1.0.13: hide the banner until the next launch. */
+    fun dismissUpdateBanner() {
+        _updateBannerDismissed.value = true
+    }
+
+    /**
+     * v1.0.8, throttle REMOVED v1.0.13: check GitHub for a newer release
+     * on EVERY launch — the old once-a-day gate (last-check epoch in
+     * SharedPreferences) is gone, so a release published after the last
+     * check is seen at the very next launch. A manual check behaves the
+     * same, except it may speak (Offline / Failed / UpToDate); automatic
+     * checks stay silent unless a newer version exists. A newer release
+     * with no APK asset is [UpdateCheckResult.NoAsset], never Failed.
      * Offline: no-op — silent for automatic checks, [UpdateCheckResult.Offline]
      * for manual ones (manual checks may speak; automatic ones never do).
      * [onResult] runs on the main thread. The installed version comes from
@@ -913,16 +975,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun checkForUpdate(manual: Boolean, onResult: (UpdateCheckResult) -> Unit) {
         viewModelScope.launch {
             val app = getApplication<Application>()
-            if (!manual) {
-                val last = App.getLastUpdateCheck(app)
-                if (last > 0 && System.currentTimeMillis() - last < DAY_MS) return@launch
-            }
             if (!isOnline(app)) {
                 if (manual) onResult(UpdateCheckResult.Offline)
                 return@launch
             }
             val release = withContext(Dispatchers.IO) { UpdateChecker().fetchLatest() }
-            App.setLastUpdateCheck(app, System.currentTimeMillis())
             if (release == null) {
                 if (manual) onResult(UpdateCheckResult.Failed)
                 return@launch
@@ -932,10 +989,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (manual) onResult(UpdateCheckResult.Failed)
                 return@launch
             }
-            if (AppUpdate.isUpdateAvailable(installed.first, installed.second, release)) {
-                onResult(UpdateCheckResult.Available(release))
-            } else if (manual) {
-                onResult(UpdateCheckResult.UpToDate)
+            when (val decision = AppUpdate.decideUpdate(installed.first, installed.second, release)) {
+                is AppUpdate.UpdateDecision.Available -> {
+                    setAvailableUpdate(decision.release)
+                    onResult(UpdateCheckResult.Available(decision.release))
+                }
+                is AppUpdate.UpdateDecision.NoAsset ->
+                    onResult(UpdateCheckResult.NoAsset(decision.release))
+                AppUpdate.UpdateDecision.UpToDate ->
+                    if (manual) onResult(UpdateCheckResult.UpToDate)
             }
         }
     }
@@ -944,16 +1006,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * v1.0.8: download the release APK to cacheDir/update/. The Activity
      * observes [updateDownloadState] and fires the system install prompt
      * when it becomes [UpdateDownloadState.Downloaded] — the ViewModel
-     * never starts an activity itself.
+     * never starts an activity itself. v1.0.13: a release with no APK
+     * asset ([AppUpdate.ReleaseInfo.apkUrl] null) cannot download — the
+     * call is a no-op; the NoAsset dialog has no Update button, so this
+     * is only a safety net.
      */
     fun downloadUpdate(release: AppUpdate.ReleaseInfo) {
+        val apkUrl = release.apkUrl ?: return
         if (_updateDownloadState.value is UpdateDownloadState.Downloading) return
         viewModelScope.launch {
             val app = getApplication<Application>()
             _updateDownloadState.value = UpdateDownloadState.Downloading(null)
             val destDir = java.io.File(app.cacheDir, "update")
             val file = withContext(Dispatchers.IO) {
-                UpdateChecker().downloadApk(release.apkUrl, destDir, release.tag) { downloaded, total ->
+                UpdateChecker().downloadApk(apkUrl, destDir, release.tag) { downloaded, total ->
                     val progress = if (total > 0) {
                         (downloaded.toFloat() / total).coerceIn(0f, 1f)
                     } else {
@@ -998,9 +1064,5 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) {
             null
         }
-    }
-
-    companion object {
-        private const val DAY_MS = 24L * 60 * 60 * 1000
     }
 }
