@@ -1,11 +1,17 @@
 package com.khp.outline.manager
 
+import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -54,7 +60,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -69,8 +74,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -92,6 +95,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
@@ -133,17 +138,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.khp.outline.manager.data.AutoBackupEntry
 import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.data.canPostNotifications
 import com.khp.outline.manager.data.loadAutoBackupSettings
 import com.khp.outline.manager.data.saveAutoBackupSettings
 import com.khp.outline.manager.data.buildInstallIntent
 import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.AutoName
+import com.khp.outline.manager.domain.BiometricState
+import com.khp.outline.manager.domain.LockMethod
+import com.khp.outline.manager.domain.buildSalesCsv
+import com.khp.outline.manager.domain.decideLockMethod
+import com.khp.outline.manager.domain.fingerprintCanBeOffered
+import com.khp.outline.manager.domain.parseBulkNames
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.MoveKey
@@ -178,7 +192,9 @@ import com.khp.outline.manager.ui.KhpColors
 import com.khp.outline.manager.ui.KhpTheme
 import com.khp.outline.manager.ui.QrCode
 import com.khp.outline.manager.worker.cancelAutoBackup
+import com.khp.outline.manager.worker.rescheduleAutoBackup
 import com.khp.outline.manager.worker.scheduleAutoBackup
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -217,13 +233,44 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** v1.0.4 App Lock: PIN gate shown on launch when the lock is enabled. */
+/**
+ * v1.0.4 App Lock: PIN gate shown on launch when the lock is enabled.
+ *
+ * v1.0.16 (Phase 2, item 3): when fingerprint unlock is ON and the
+ * device has enrolled biometrics (API 28+), the fingerprint prompt is
+ * offered FIRST — once automatically on launch, and again from the
+ * "Use fingerprint" button. Any failure, cancel, or "Use PIN" falls
+ * back to the PIN field below; the PIN hash is never touched by the
+ * fingerprint path (fingerprint only unlocks, it never replaces or
+ * reveals the PIN). API 24-27 and devices without enrolled
+ * biometrics are PIN-only.
+ */
 @Composable
 private fun LockScreen(onUnlock: () -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as App
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf(false) }
+    var fingerprintFailed by remember { mutableStateOf(false) }
+    var biometricTried by remember { mutableStateOf(false) }
+    val method = decideLockMethod(
+        fingerprintEnabled = App.isFingerprintUnlockEnabled(app),
+        pinSet = app.secureStore.getPinHash() != null,
+        state = biometricState(context),
+        sdkInt = Build.VERSION.SDK_INT,
+    )
+    // Offer fingerprint once, automatically, when the lock screen opens.
+    LaunchedEffect(method) {
+        if (method == LockMethod.FINGERPRINT_FIRST && !biometricTried) {
+            biometricTried = true
+            showBiometricPrompt(
+                activity = context as? Activity ?: return@LaunchedEffect,
+                onSuccess = onUnlock,
+                onFailed = { fingerprintFailed = true },
+                onFallback = { /* PIN field below stays — nothing to do */ },
+            )
+        }
+    }
     Column(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -231,6 +278,26 @@ private fun LockScreen(onUnlock: () -> Unit) {
     ) {
         Text(text = stringResource(R.string.unlock_title), fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(16.dp))
+        if (method == LockMethod.FINGERPRINT_FIRST) {
+            Button(
+                onClick = {
+                    fingerprintFailed = false
+                    showBiometricPrompt(
+                        activity = context as? Activity ?: return@Button,
+                        onSuccess = onUnlock,
+                        onFailed = { fingerprintFailed = true },
+                        onFallback = { /* PIN field below stays */ },
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text(stringResource(R.string.use_fingerprint), fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            if (fingerprintFailed) {
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.fingerprint_failed), color = KhpColors.Red, fontSize = 14.sp)
+            }
+            Spacer(Modifier.height(16.dp))
+        }
         OutlinedTextField(
             value = pin,
             onValueChange = {
@@ -259,6 +326,68 @@ private fun LockScreen(onUnlock: () -> Unit) {
             Text(stringResource(R.string.wrong_pin), color = KhpColors.Red, fontSize = 14.sp)
         }
     }
+}
+
+/** v1.0.16 (Phase 2, item 3): the device's biometric state, mapped from BiometricManager. API < 28 has no framework prompt. */
+private fun biometricState(context: Context): BiometricState {
+    if (Build.VERSION.SDK_INT < 28) return BiometricState.UNAVAILABLE
+    val manager = context.getSystemService(BiometricManager::class.java)
+        ?: return BiometricState.UNAVAILABLE
+    val code = if (Build.VERSION.SDK_INT >= 30) {
+        manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+    } else {
+        @Suppress("DEPRECATION")
+        manager.canAuthenticate()
+    }
+    return when (code) {
+        BiometricManager.BIOMETRIC_SUCCESS -> BiometricState.AVAILABLE
+        BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> BiometricState.NONE_ENROLLED
+        BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE -> BiometricState.NO_HARDWARE
+        else -> BiometricState.UNAVAILABLE
+    }
+}
+
+/**
+ * v1.0.16 (Phase 2, item 3): one framework BiometricPrompt attempt
+ * (android.hardware.biometrics, API 28+, no new dependency).
+ * Success unlocks; a failed match reports via [onFailed] (the system
+ * prompt stays open for retries); any error, cancel, or "Use PIN"
+ * reports via [onFallback] — the PIN field is the fallback in all
+ * cases. The prompt never sees, changes, or reveals the PIN hash.
+ */
+private fun showBiometricPrompt(
+    activity: Activity,
+    onSuccess: () -> Unit,
+    onFailed: () -> Unit,
+    onFallback: () -> Unit,
+) {
+    if (Build.VERSION.SDK_INT < 28) {
+        onFallback()
+        return
+    }
+    val executor = ContextCompat.getMainExecutor(activity)
+    val prompt = BiometricPrompt.Builder(activity)
+        .setTitle(activity.getString(R.string.unlock_title))
+        .setSubtitle(activity.getString(R.string.fingerprint_hint))
+        .setNegativeButton(activity.getString(R.string.use_pin), executor) { _, _ -> onFallback() }
+        .build()
+    prompt.authenticate(
+        CancellationSignal(),
+        executor,
+        object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                onFallback()
+            }
+
+            override fun onAuthenticationFailed() {
+                onFailed()
+            }
+        },
+    )
 }
 
 private sealed interface Dialog {
@@ -306,6 +435,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     val allKeys by vm.allKeys.collectAsState()
     val presets by vm.presets.collectAsState()
     val allSales by vm.allSales.collectAsState()
+    // v1.0.16 (item 9): Exp toggle, for the QR / Change-server dialogs.
+    val showExpSuffix by vm.showExpSuffix.collectAsState()
     // v1.0.9: the drawer totals line + unpaid-credit section read all sales.
     LaunchedEffect(Unit) { vm.loadAllSales() }
     val todayTotals = remember(allSales) {
@@ -418,6 +549,16 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
         if (uri != null && serverId != null) vm.importSingleServer(uri, serverId)
     }
 
+    // v1.0.16 (Phase 3, item 3): server-down alerts need the runtime
+    // notification permission on Android 13+ — requested from Settings
+    // when the user turns the toggle on; granting it enables the
+    // toggle (denying leaves it off, no toast spam).
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) vm.setServerDownAlertsEnabled(true)
+    }
+
     // Shared key actions (used by the key list and the global search list).
     // v1.0.7: Copy copies the TAGGED link — #Name_Exp_D_M_YYYY.
     val onCopyKey: (KeyRow) -> Unit = { row ->
@@ -488,6 +629,9 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onToggleHideExpired = { vm.setHideExpired(it) },
                 onUpdateAvailable = { release -> dialog = Dialog.UpdateAvailable(release) },
                 onUpdateNoAsset = { release -> dialog = Dialog.UpdateNoAsset(release) },
+                onRequestNotificationPermission = {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                },
             )
             showDailySales -> DailySalesScreen(
                 vm = vm,
@@ -525,9 +669,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     serverId = serverId,
                     onOpenDrawer = openDrawer,
                     onAddKey = { dialog = Dialog.AddKey },
-                    onDeleteServer = { dialog = Dialog.DeleteServer(serverId) },
-                    onServerSettings = { dialog = Dialog.ServerSettings },
-                    onRenameServer = { dialog = Dialog.RenameServer(serverId) },
                     onCopyKey = onCopyKey,
                     onEditKey = onEditKey,
                     onDeleteKey = onDeleteKey,
@@ -536,7 +677,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     onToggleKey = onToggleKey,
                     onRenewKey = onRenewKey,
                     onShareKey = onShareKey,
-                    onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(serverId, count) },
                     onShowUpdate = { release -> dialog = Dialog.UpdateAvailable(release) },
                 )
             }
@@ -631,6 +771,13 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onTogglePin = { vm.togglePin(d.serverId); dialog = Dialog.None },
                 onServerBackup = { dialog = Dialog.ServerBackup(d.serverId) },
                 onDeleteServer = { dialog = Dialog.DeleteServer(d.serverId) },
+                // v1.0.16 (item 9): expired-key count for this server,
+                // for the moved "Delete expired keys" row.
+                expiredCount = run {
+                    val now = System.currentTimeMillis()
+                    allKeys.count { it.serverId == d.serverId && it.expiresAtEpochMs != null && it.expiresAtEpochMs < now }
+                },
+                onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(d.serverId, count) },
             ) else dialog = Dialog.None
         }
         is Dialog.ServerBackup -> {
@@ -652,7 +799,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 },
             ) else dialog = Dialog.None
         }
-        is Dialog.QrKey -> QrCodeDialog(row = d.row, onDismiss = { dialog = Dialog.None })
+        is Dialog.QrKey -> QrCodeDialog(row = d.row, onDismiss = { dialog = Dialog.None }, showExpSuffix = showExpSuffix)
         is Dialog.ChangeServer -> {
             val isMoving by vm.isMovingKey.collectAsState()
             ChangeServerDialog(
@@ -663,6 +810,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onMove = { targetServerId ->
                     vm.moveKey(d.row.serverId, d.row.keyId, targetServerId) { dialog = Dialog.None }
                 },
+                showExpSuffix = showExpSuffix,
             )
         }
         is Dialog.DeleteExpired -> ConfirmDialog(
@@ -946,10 +1094,14 @@ private fun ServersScreen(
     val servers by vm.servers.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
     val alerts by vm.usageAlerts.collectAsState()
+    // v1.0.16 (Phase 3, item 2): days of GB left per key, for the red badge.
+    val gbOutDaysByKey by vm.gbOutDaysByKey.collectAsState()
     val isRefreshing by vm.isRefreshing.collectAsState()
     // v1.0.15 (item 11): per-server reachability for the card dots.
     val reachableById by vm.serverReachableById.collectAsState()
     val query by vm.searchQuery.collectAsState()
+    // v1.0.16 (item 9): search-result key cards follow the Exp toggle too.
+    val showExpSuffix by vm.showExpSuffix.collectAsState()
     var searchResults by remember { mutableStateOf<List<KeyRow>>(emptyList()) }
     // v1.0.13: the search list shares the always-visible circles, so it
     // shares selection too — keyed "serverId/keyId" because key ids are
@@ -1075,10 +1227,12 @@ private fun ServersScreen(
                                 onChangeServer = { onChangeServer(row) },
                                 onRenew = { onRenewKey(row) },
                                 onShare = { onShareKey(row) },
+                                showExpSuffix = showExpSuffix,
                                 isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                                 isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                                 alerts = alertsByKey[row.serverId + "/" + row.keyId]
                                     ?.map { it.reason } ?: emptyList(),
+                                gbOutDays = gbOutDaysByKey[row.serverId + "/" + row.keyId],
                             )
                         }
                     }
@@ -1198,10 +1352,46 @@ private fun ServerCard(server: ServerEntity, stats: ServerStats, reachable: Bool
  * today-only summary, so today's row appears at the top only once it
  * has sales — and it is never listed as a closed day.
  */
+/**
+ * v1.0.16 (item 1): a Daily Sales amount ("73,000 ks") that NEVER
+ * wraps to a second line — the "ks" used to drop below the number on
+ * the monthly total row and on day rows. One line, right-aligned,
+ * shrinking 14sp down to 11sp when the amount is long, so the
+ * columns stay exactly aligned with the approved sample
+ * (v1015-daily-sales-sample.png).
+ */
+@Composable
+private fun DailyAmountText(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(modifier = modifier) {
+        val measurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        val availablePx = with(density) { maxWidth.toPx() }
+        val size = remember(text, availablePx) {
+            listOf(14, 13, 12, 11).firstOrNull { size ->
+                measurer.measure(
+                    text,
+                    TextStyle(fontSize = size.sp, fontWeight = FontWeight.Bold),
+                ).size.width <= availablePx
+            }?.sp ?: 11.sp
+        }
+        Text(
+            text = text,
+            fontSize = size, fontWeight = FontWeight.Bold,
+            color = color, textAlign = TextAlign.End,
+            maxLines = 1, softWrap = false,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val allSales by vm.allSales.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
     val keyCreatedAtByKey = remember(allKeys) {
@@ -1294,19 +1484,21 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                                 text = monthTotals.keysText(),
                                 fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 color = KhpColors.Lime,
+                                maxLines = 1, softWrap = false,
                                 modifier = Modifier.weight(68f),
                             )
                             Text(
                                 text = monthTotals.termText(),
                                 fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 color = KhpColors.Lime,
+                                maxLines = 1, softWrap = false,
                                 modifier = Modifier.weight(60f),
                             )
-                            Text(
+                            // v1.0.16 (item 1): the amount never wraps —
+                            // "73,000 ks" stays on ONE line (auto-shrink).
+                            DailyAmountText(
                                 text = monthTotals.amountText(),
-                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 color = KhpColors.Lime,
-                                textAlign = TextAlign.End,
                                 modifier = Modifier.weight(76f),
                             )
                             Spacer(Modifier.width(20.dp))
@@ -1342,17 +1534,20 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                                 Text(
                                     text = totals.keysText(),
                                     fontSize = 14.sp,
+                                    maxLines = 1, softWrap = false,
                                     modifier = Modifier.weight(68f),
                                 )
                                 Text(
                                     text = totals.termText(),
                                     fontSize = 14.sp,
+                                    maxLines = 1, softWrap = false,
                                     modifier = Modifier.weight(60f),
                                 )
-                                Text(
+                                // v1.0.16 (item 1): the amount never wraps —
+                                // "73,000 ks" stays on ONE line (auto-shrink).
+                                DailyAmountText(
                                     text = totals.amountText(),
-                                    fontSize = 14.sp,
-                                    textAlign = TextAlign.End,
+                                    color = KhpColors.OnBackground,
                                     modifier = Modifier.weight(76f),
                                 )
                                 Text(
@@ -1366,17 +1561,63 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                     }
                 }
             }
-            Button(
-                onClick = {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, shareText())
+            // v1.0.16 (Phase 2, item 1): Export CSV sits next to Share —
+            // the sales ledger as a CSV file (date, server, key, term,
+            // price), newest first, shared from the app cache through
+            // the FileProvider so he can save or send it. The CSV is
+            // built off the IO thread; a failure speaks with a toast.
+            fun exportCsv() {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val csv = buildSalesCsv(allSales)
+                        val dir = File(context.cacheDir, "sales").apply { mkdirs() }
+                        val fileName = "sales-" +
+                            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".csv"
+                        val file = File(dir, fileName)
+                        file.writeText(csv, Charsets.UTF_8)
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            file,
+                        )
+                        withContext(Dispatchers.Main) {
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/csv"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(
+                                Intent.createChooser(intent, context.getString(R.string.export_csv)),
+                            )
+                        }
+                    } catch (e: Exception) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.export_csv_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
-                    context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
-                },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-            ) { Text(stringResource(R.string.share), fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, shareText())
+                        }
+                        context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
+                    },
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                ) { Text(stringResource(R.string.share), fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+                OutlinedButton(
+                    onClick = { exportCsv() },
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) { Text(stringResource(R.string.export_csv), fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -1413,6 +1654,8 @@ private fun ExpiringSoonScreen(vm: MainViewModel, onBack: () -> Unit) {
             if (days in 0..3) Triple(key, lastDay, days) else null
         }.sortedBy { it.second }
     }
+    // v1.0.16 (item 9): expiring-soon names follow the Exp toggle too.
+    val showExpSuffix by vm.showExpSuffix.collectAsState()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -1444,6 +1687,7 @@ private fun ExpiringSoonScreen(vm: MainViewModel, onBack: () -> Unit) {
                                 text = SsLink.displayName(
                                     AutoName.displayName(key.name, key.keyId),
                                     key.expiresAtEpochMs,
+                                    showExpSuffix,
                                 ),
                                 fontSize = 16.sp, fontWeight = FontWeight.Bold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -1552,9 +1796,6 @@ private fun KeysScreen(
     serverId: String,
     onOpenDrawer: () -> Unit,
     onAddKey: () -> Unit,
-    onDeleteServer: () -> Unit,
-    onServerSettings: () -> Unit,
-    onRenameServer: () -> Unit,
     onCopyKey: (KeyRow) -> Unit,
     onEditKey: (KeyRow) -> Unit,
     onDeleteKey: (KeyRow) -> Unit,
@@ -1563,7 +1804,6 @@ private fun KeysScreen(
     onToggleKey: (KeyRow) -> Unit,
     onRenewKey: (KeyRow) -> Unit,
     onShareKey: (KeyRow) -> Unit,
-    onDeleteExpired: (Int) -> Unit,
     /** v1.0.13: open the update dialog for the banner's Update button. */
     onShowUpdate: (AppUpdate.ReleaseInfo) -> Unit,
 ) {
@@ -1572,6 +1812,8 @@ private fun KeysScreen(
     val keys by vm.keysForSelected.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
     val alerts by vm.usageAlerts.collectAsState()
+    // v1.0.16 (Phase 3, item 2): days of GB left per key, for the red badge.
+    val gbOutDaysByKey by vm.gbOutDaysByKey.collectAsState()
     val todaySales by vm.salesToday.collectAsState()
     val isRefreshing by vm.isRefreshing.collectAsState()
     val isCreating by vm.isCreatingKey.collectAsState()
@@ -1583,12 +1825,15 @@ private fun KeysScreen(
     var showSalesDialog by remember { mutableStateOf(false) }
     var showCreditDialog by remember { mutableStateOf(false) }
     val reachable by vm.serverReachable.collectAsState()
-    var menuOpen by remember { mutableStateOf(false) }
+    // v1.0.16 (item 9): Exp suffix toggle — one toggle for all servers.
+    val showExpSuffix by vm.showExpSuffix.collectAsState()
     // v1.0.13: persistent update banner — shown while a downloadable
     // update is known and not dismissed this launch.
     val availableUpdate by vm.availableUpdate.collectAsState()
     val updateBannerDismissed by vm.updateBannerDismissed.collectAsState()
-    // v1.0.12: bulk select + delete — entered from the top ⋮ menu.
+    // v1.0.12: bulk select + delete — entered by tapping a card's
+    // select circle (v1.0.16: the top ⋮ menu that used to hold
+    // "Select" is gone; the always-visible circles are the way in).
     var selectionMode by remember { mutableStateOf(false) }
     var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteSelected by remember { mutableStateOf(false) }
@@ -1606,11 +1851,6 @@ private fun KeysScreen(
     // v1.0.7: TG/VB flags + usage alerts, looked up from the cached keys.
     val entityById = remember(allKeys) { allKeys.associateBy { it.serverId + "/" + it.keyId } }
     val alertsByKey = remember(alerts) { alerts.groupBy { it.serverId + "/" + it.keyId } }
-    // v1.0.7: expired keys on this server (bulk delete, count shown first).
-    val expiredCount = remember(allKeys, serverId) {
-        val now = System.currentTimeMillis()
-        allKeys.count { it.serverId == serverId && it.expiresAtEpochMs != null && it.expiresAtEpochMs < now }
-    }
 
     // After creating a key, scroll to it so the user sees it immediately.
     LaunchedEffect(lastCreated, keys) {
@@ -1695,35 +1935,23 @@ private fun KeysScreen(
                             Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.refresh), tint = KhpColors.Lime)
                         }
                     }
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = null)
-                    }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        // v1.0.12: bulk select — "Select" enters selection
-                        // mode (small checkbox at the left of each card).
-                        if (!selectionMode) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.select_keys)) },
-                                onClick = { menuOpen = false; selectionMode = true },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.server_settings)) },
-                            onClick = { menuOpen = false; onServerSettings() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.rename_server)) },
-                            onClick = { menuOpen = false; onRenameServer() },
-                        )
-                        if (expiredCount > 0) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.delete_expired_keys)) },
-                                onClick = { menuOpen = false; onDeleteExpired(expiredCount) },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delete_server), color = KhpColors.Red) },
-                            onClick = { menuOpen = false; onDeleteServer() },
+                    // v1.0.16 (item 9): Exp toggle — a SMALL calendar
+                    // icon in the old ⋮ spot, the same 48dp height as
+                    // the refresh arrow, icon only, no text (sample
+                    // v1016-exp-symbol-sample.png option 1, calendar).
+                    // Lime = Exp dates shown in key names, grey =
+                    // plain names. One tap toggles, for ALL servers at
+                    // once; the "Exp dd/mm/yyyy" line on each card
+                    // stays visible either way. The old ⋮ menu is
+                    // gone: Select = the always-visible circles,
+                    // Server settings / Rename / Delete = the drawer
+                    // long-press server menu, Delete expired keys =
+                    // the same long-press menu.
+                    IconButton(onClick = { vm.setShowExpSuffix(!showExpSuffix) }) {
+                        Icon(
+                            Icons.Filled.DateRange,
+                            contentDescription = null,
+                            tint = if (showExpSuffix) KhpColors.Lime else KhpColors.OnSurfaceMuted,
                         )
                     }
                 },
@@ -1807,35 +2035,42 @@ private fun KeysScreen(
             // v1.0.15: pinned-server tabs (sample
             // v1015-servertabs-full-sample.png) — one tap switches the
             // whole key list to that server, no drawer needed. ONLY
-            // pinned servers (he mostly pins 3, often 4); 2+ to show;
-            // the row scrolls sideways when more are pinned. Unpinned
-            // servers stay in the drawer under All servers. Selected
-            // box is lime with black text, others dark with grey text.
+            // pinned servers (he mostly pins 3, often 4); 2+ to show.
+            // v1.0.16 (items 15-16): 2–4 pinned split the full width
+            // equally (sample v1016-tabs-oval-sample.png); 5+ keep the
+            // fixed-size sideways-scrolling tabs. Tabs are CAPSULE
+            // shaped (fully rounded ends) — RoundedCornerShape(50)
+            // clamps to half the tab height. Selected tab is lime
+            // with black text, others dark with grey text.
             val pinnedServers = remember(servers) {
                 servers.filter { it.pinned }.sortedBy { it.displayName.lowercase() }
             }
             if (pinnedServers.size >= 2) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    pinnedServers.forEach { pinned ->
-                        val selected = pinned.id == serverId
-                        Box(
-                            modifier = Modifier
-                                .background(
-                                    if (selected) KhpColors.Lime else KhpColors.Surface,
-                                    RoundedCornerShape(12.dp),
-                                )
-                                .clickable { vm.selectServer(pinned.id) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = pinned.displayName.ifBlank { pinned.serverName },
-                                fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                                color = if (selected) Color.Black else KhpColors.OnSurfaceMuted,
-                                maxLines = 1, softWrap = false,
+                if (tabsUseEqualWidth(pinnedServers.size)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pinnedServers.forEach { pinned ->
+                            ServerTab(
+                                pinned = pinned,
+                                selected = pinned.id == serverId,
+                                modifier = Modifier.weight(1f),
+                                onClick = { vm.selectServer(pinned.id) },
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pinnedServers.forEach { pinned ->
+                            ServerTab(
+                                pinned = pinned,
+                                selected = pinned.id == serverId,
+                                modifier = Modifier,
+                                onClick = { vm.selectServer(pinned.id) },
                             )
                         }
                     }
@@ -1948,10 +2183,12 @@ private fun KeysScreen(
                             onChangeServer = { onChangeServer(row) },
                             onRenew = { onRenewKey(row) },
                             onShare = { onShareKey(row) },
+                            showExpSuffix = showExpSuffix,
                             isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                             isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                             alerts = alertsByKey[row.serverId + "/" + row.keyId]
                                 ?.map { it.reason } ?: emptyList(),
+                            gbOutDays = gbOutDaysByKey[row.serverId + "/" + row.keyId],
                         )
                     }
                 }
@@ -1998,6 +2235,40 @@ private fun KeysScreen(
                 exitSelection()
                 vm.deleteKeys(serverId, toDelete)
             },
+        )
+    }
+}
+
+/**
+ * v1.0.16 (items 15-16): one pinned-server tab — CAPSULE shaped
+ * (fully rounded ends, NOT a rectangular box and NOT a true ellipse),
+ * lime with black text when selected, dark with grey text otherwise.
+ * The caller supplies the width: [Modifier.weight(1f)] for the 2–4
+ * equal-width layout, plain [Modifier] for the 5+ scrolling row.
+ */
+@Composable
+private fun ServerTab(
+    pinned: ServerEntity,
+    selected: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .background(
+                if (selected) KhpColors.Lime else KhpColors.Surface,
+                RoundedCornerShape(50),
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = pinned.displayName.ifBlank { pinned.serverName },
+            fontSize = 15.sp, fontWeight = FontWeight.Bold,
+            color = if (selected) Color.Black else KhpColors.OnSurfaceMuted,
+            maxLines = 1, softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -2439,13 +2710,15 @@ private fun CreditDetailDialog(
  * v1.0.7: the name shows SsLink.displayName — `Name_Exp_D_M_YYYY`
  * (plain name when no expiry); the right-side Exp text keeps its
  * dd/MM/yyyy form but shows the LAST valid day (a night-12:00 expiry
- * displays its own day, not the next morning). Lime TG / VB pills sit
- * immediately right of the display name when set; a usage-alert warning
- * row appears under the usage line when the key is near its limit or
- * using suspiciously fast.
+ * displays its own day, not the next morning). v1.0.16 (item 9): the
+ * Exp toggle hides the `_Exp_` suffix from the name (plain name) —
+ * the right-side Exp line stays visible either way. Purple TG / VB
+ * pills sit immediately right of the display name when set; a
+ * usage-alert warning row appears under the usage line when the key
+ * is near its limit or using suspiciously fast.
  *
- * v1.0.8: a lime 'Moved from SG' pill sits after the TG/VB pills when
- * the key was moved from another server. */
+ * v1.0.8: a blue 'FROM SG' pill sits after the TG/VB pills when the
+ * key was moved from another server (v1.0.16 item 3). */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun KeyRowCard(
@@ -2474,11 +2747,18 @@ private fun KeyRowCard(
     // Share (straight to Telegram via the share sheet).
     onRenew: () -> Unit = {},
     onShare: () -> Unit = {},
+    // v1.0.16 (item 9): Exp suffix toggle — false shows plain names.
+    showExpSuffix: Boolean = true,
+    // v1.0.16 (Phase 3, item 2): GB-out prediction — days of GB left
+    // (null = no prediction); the red badge shows only at <= 7 days.
+    gbOutDays: Int? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // v1.0.7: display name carries the expiry tag.
-    val displayName = remember(row.displayName, row.expiresAtEpochMs) {
-        SsLink.displayName(row.displayName, row.expiresAtEpochMs)
+    // v1.0.16 (item 9): the toggle switches the suffix here — the
+    // right-side "Exp dd/mm/yyyy" line below is NOT affected.
+    val displayName = remember(row.displayName, row.expiresAtEpochMs, showExpSuffix) {
+        SsLink.displayName(row.displayName, row.expiresAtEpochMs, showExpSuffix)
     }
     // v1.0.13: tapping the circle selects; the inner clickable consumes
     // the tap, so the card's own onClick (menu / toggle) does not fire.
@@ -2556,33 +2836,37 @@ private fun KeyRowCard(
         val cardBody: @Composable () -> Unit = {
             // v1.0.11: pills sit in FIXED slots, right-aligned as a group,
             // so they line up top-to-bottom across cards: slot 1 = TG/VB,
-            // slot 2 = Credit, slot 3 = 'Moved from …'. An empty slot
-            // keeps an invisible same-size pill so the later slots stay
-            // in place (a Credit-only card still shows Credit in slot 2).
-            // v1.0.14: slot 4 = Disabled (grey pill, Option A from
-            // v1014-disabled-sample.png) — a disabled key that also has
-            // TG/VB/Credit shows those pills PLUS Disabled, in the same
-            // slots. The name takes the remaining width and ellipsizes.
-            // The slot order itself is the pure [keyCardPills] helper.
+            // slot 2 = Credit, slot 3 = 'FROM …', slot 4 = Disabled.
+            // v1.0.16 (item 2): ONLY the pills that are present are
+            // rendered, packed close together — the old invisible
+            // placeholder pills left a big empty gap between TG and OFF.
+            // The group is right-aligned, so a pill's position against
+            // the card's right edge never moves (a Credit-only card
+            // still shows Credit in its usual place). The slot order
+            // itself is the pure [keyCardPills] helper.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // v1.0.15: badged keys get MAXIMUM name space (Option A,
                 // sample v1015-badged-name-sample.png) — the name
-                // auto-shrinks just enough (16sp down to 12sp) to fit
-                // on ONE line with the pills, so the full name + date
-                // shows; the card height stays uniform. The name gets
-                // whatever width is left after the pills (weight 1f),
-                // measured with TextMeasurer — no guessing.
+                // auto-shrinks just enough to fit on ONE line with the
+                // pills, so the full name + date shows; the card height
+                // stays uniform. v1.0.16 (item 4): the shrink runs
+                // 16sp down to 10sp (was 12sp) — the _Exp_D_M_YYYY
+                // part must NEVER be truncated/hidden by pills; if a
+                // name still cannot fit even at 10sp, only then does
+                // it ellipsize. The name gets whatever width is left
+                // after the pills (weight 1f), measured with
+                // TextMeasurer — no guessing.
                 val nameMeasurer = rememberTextMeasurer()
                 BoxWithConstraints(modifier = Modifier.weight(1f)) {
                     val density = LocalDensity.current
                     val availablePx = with(density) { maxWidth.toPx() }
                     val nameSize = remember(displayName, availablePx) {
-                        listOf(16, 15, 14, 13, 12).firstOrNull { size ->
+                        listOf(16, 15, 14, 13, 12, 11, 10).firstOrNull { size ->
                             nameMeasurer.measure(
                                 displayName,
                                 TextStyle(fontSize = size.sp, fontWeight = FontWeight.Bold),
                             ).size.width <= availablePx
-                        }?.sp ?: 12.sp
+                        }?.sp ?: 10.sp
                     }
                     Text(
                         text = displayName,
@@ -2598,40 +2882,54 @@ private fun KeyRowCard(
                 val pills = remember(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled) {
                     keyCardPills(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled)
                 }
-                if (pills.isNotEmpty()) {
+                if (pills.isNotEmpty() || gbOutDays != null) {
                     Spacer(Modifier.width(6.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        // Slot 1: TG / VB.
+                        // Slot 1: TG / VB — v1.0.16 (item 7): purple
+                        // with white text (sample
+                        // v1015-tgvb-purple-sample.png).
                         if (pills.contains(KeyCardPill.TG)) {
-                            BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
+                            BadgePill(text = "TG", containerColor = KhpColors.Purple, textColor = Color.White)
                         } else if (pills.contains(KeyCardPill.VB)) {
-                            BadgePill(text = "VB", containerColor = KhpColors.Lime, textColor = Color.Black)
-                        } else {
-                            Box(Modifier.alpha(0f)) {
-                                BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
-                            }
+                            BadgePill(text = "VB", containerColor = KhpColors.Purple, textColor = Color.White)
                         }
                         // Slot 2: Credit.
                         if (pills.contains(KeyCardPill.CREDIT)) {
                             CreditBadge()
-                        } else {
-                            Box(Modifier.alpha(0f)) { CreditBadge() }
                         }
-                        // Slot 3 (v1.0.8): 'Moved from SG' — after Credit.
+                        // Slot 3 (v1.0.8): 'FROM JP' — v1.0.16 (item 3):
+                        // "FROM " + server code only, blue pill with
+                        // white text (sample v1015-fromjp-sample.png).
                         if (pills.contains(KeyCardPill.MOVED_FROM)) {
                             row.movedFromServer?.let { from ->
                                 BadgePill(
                                     text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
-                                    containerColor = KhpColors.Lime, textColor = Color.Black,
+                                    containerColor = KhpColors.Blue, textColor = Color.White,
                                 )
                             }
                         }
-                        // Slot 4 (v1.0.14): Disabled — grey, never red.
+                        // Slot 4 (v1.0.14): Disabled — red OFF pill
+                        // (v1.0.15, sample v1015-off-pill-sample.png).
                         if (pills.contains(KeyCardPill.DISABLED)) {
                             DisabledBadge()
+                        }
+                        // v1.0.16 (Phase 3, item 2): GB-out prediction —
+                        // red "Runs out in ~N days" badge (today when
+                        // 0 days are left). Only when a prediction
+                        // exists and is <= 7 days (the ViewModel only
+                        // supplies those).
+                        if (gbOutDays != null) {
+                            BadgePill(
+                                text = if (gbOutDays == 0) {
+                                    stringResource(R.string.gb_out_badge_today)
+                                } else {
+                                    stringResource(R.string.gb_out_badge, gbOutDays)
+                                },
+                                containerColor = KhpColors.Red, textColor = Color.White,
+                            )
                         }
                     }
                 }
@@ -2712,6 +3010,14 @@ private fun KeyRowCard(
                         color = KhpColors.Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                     )
                 }
+                // v1.0.16 (Phase 3, item 1): leak detective — a >= 5 GB
+                // jump within 30 minutes between two refreshes.
+                if (alerts.contains(UsageAlertReason.Leak)) {
+                    Text(
+                        text = "⚠ " + stringResource(R.string.alert_leak),
+                        color = KhpColors.Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
             }
             if (showServer) {
                 Spacer(Modifier.height(2.dp))
@@ -2787,7 +3093,7 @@ private fun SelectionCheckbox(selected: Boolean, modifier: Modifier = Modifier) 
     }
 }
 
-/** Small lime TG / VB pill beside a key name. */
+/** Small pill beside a key name — TG / VB (purple, v1.0.16) or 'FROM …' (blue, v1.0.16). */
 @Composable
 private fun BadgePill(text: String, containerColor: Color, textColor: Color) {
     Box(
@@ -2799,17 +3105,21 @@ private fun BadgePill(text: String, containerColor: Color, textColor: Color) {
     }
 }
 
-/** v1.0.11: amber Credit pill (slot 2 in the key-card pill row). */
+/** v1.0.11: Credit pill (slot 2 in the key-card pill row).
+ *  v1.0.16 (item 8): SOLID pink box with white "Credit" text
+ *  (sample v1015-credit-pink-sample.png) — the old gold/amber pill
+ *  is gone. Other amber usages (usage-bar >= 90%, warning texts)
+ *  are untouched. */
 @Composable
 private fun CreditBadge() {
     Box(
         modifier = Modifier
-            .background(KhpColors.Amber.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
+            .background(KhpColors.Pink, RoundedCornerShape(4.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
             text = stringResource(R.string.credit_badge),
-            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
+            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White,
         )
     }
 }
@@ -2942,6 +3252,8 @@ private fun ChangeServerDialog(
     isMoving: Boolean,
     onDismiss: () -> Unit,
     onMove: (String) -> Unit,
+    // v1.0.16 (item 9): the shown name follows the Exp toggle.
+    showExpSuffix: Boolean = true,
 ) {
     var selectedId by remember { mutableStateOf<String?>(null) }
     val remaining = remember(row) { MoveKey.remainingLimitBytes(row.dataLimitBytes, row.trafficBytes) }
@@ -2974,7 +3286,7 @@ private fun ChangeServerDialog(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = SsLink.displayName(row.displayName, row.expiresAtEpochMs),
+                    text = SsLink.displayName(row.displayName, row.expiresAtEpochMs, showExpSuffix),
                     color = KhpColors.OnSurfaceMuted,
                     fontSize = 14.sp,
                     maxLines = 1,
@@ -3073,8 +3385,10 @@ private fun MenuRow(text: String, textColor: Color, onClick: () -> Unit) {
 
 /** v1.0.7: QR code dialog — the tagged share link as a scannable code. */
 @Composable
-private fun QrCodeDialog(row: KeyRow, onDismiss: () -> Unit) {
+private fun QrCodeDialog(row: KeyRow, onDismiss: () -> Unit, showExpSuffix: Boolean = true) {
     val tagged = remember(row) {
+        // The QR / share link ALWAYS carries the _Exp_ tag, even when
+        // the Exp toggle hides it from the list name (v1.0.16 item 9).
         SsLink.taggedShareUrl(row.shareUrl, row.displayName, row.expiresAtEpochMs)
     }
     val bitmap = remember(tagged) { QrCode.encode(tagged, 512) }
@@ -3088,7 +3402,7 @@ private fun QrCodeDialog(row: KeyRow, onDismiss: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    text = SsLink.displayName(row.displayName, row.expiresAtEpochMs),
+                    text = SsLink.displayName(row.displayName, row.expiresAtEpochMs, showExpSuffix),
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                     maxLines = 1,
@@ -3235,10 +3549,15 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
     // once, the re-run creates past the warning.
     var showDuplicateConfirm by remember { mutableStateOf(false) }
     var duplicateConfirmed by remember { mutableStateOf(false) }
+    // v1.0.16 (Phase 2, item 4): Bulk mode — many names, one preset.
+    var bulkMode by remember { mutableStateOf(false) }
+    var bulkNamesText by remember { mutableStateOf("") }
 
     val customActive = customGb.isNotBlank() || customDateMs != null ||
         customPrice.isNotBlank() || gbFocused || priceFocused
-    val presetsDisabled = customActive
+    // v1.0.16 (Phase 2, item 4): Bulk is preset-only — a stale Custom
+    // entry must never disable the preset rows in Bulk mode.
+    val presetsDisabled = customActive && !bulkMode
     val customDisabled = selectedPreset != null
 
     fun create() {
@@ -3286,6 +3605,43 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         onDismiss()
     }
 
+    /**
+     * v1.0.16 (Phase 2, item 4): Bulk create — one preset for every
+     * name, one name per line. Names that already exist on this
+     * server are skipped (the ViewModel checks the cached keys and
+     * reports them); one toast at the end says how many were created
+     * and which were not. No links are copied — there are too many
+     * to paste at once. The ViewModel does ONE refresh at the end,
+     * never one per key.
+     */
+    fun createBulk() {
+        if (selectedPreset == null) { errorRes = R.string.bulk_select_preset; return }
+        val names = parseBulkNames(bulkNamesText)
+        if (names.isEmpty()) { errorRes = R.string.bulk_no_names; return }
+        val preset = selectedPreset!!
+        vm.createKeysBulk(
+            preset = preset,
+            names = names,
+            isCredit = isCredit,
+            dontCount = dontCount,
+            isTelegram = isTelegram,
+            isViber = isViber,
+        ) { result ->
+            val notCreated = result.skipped + result.failed
+            val text = if (notCreated.isEmpty()) {
+                context.getString(R.string.bulk_created, result.created, 0)
+            } else {
+                context.getString(
+                    R.string.bulk_created_skipped,
+                    result.created,
+                    notCreated.joinToString(", "),
+                )
+            }
+            Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+            onDismiss()
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.add_key_title), fontWeight = FontWeight.Bold) },
@@ -3293,13 +3649,45 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                OutlinedTextField(
-                    value = name, onValueChange = { name = it; errorRes = null },
-                    modifier = Modifier.fillMaxWidth().height(60.dp),
-                    label = { Text(stringResource(R.string.key_name) + " *") },
-                    placeholder = { Text(stringResource(R.string.key_name)) },
-                    singleLine = true,
-                )
+                // v1.0.16 (Phase 2, item 4): Single / Bulk toggle — Bulk
+                // swaps the one name field for a multi-line list; the
+                // preset rows and the checkboxes below apply to every
+                // key in both modes. Single mode is exactly as before.
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { bulkMode = false },
+                        modifier = Modifier.weight(1f),
+                        colors = if (!bulkMode) ButtonDefaults.outlinedButtonColors(
+                            containerColor = KhpColors.Lime, contentColor = Color.Black,
+                        ) else ButtonDefaults.outlinedButtonColors(),
+                    ) { Text(stringResource(R.string.single_key), fontWeight = FontWeight.Bold) }
+                    OutlinedButton(
+                        onClick = { bulkMode = true },
+                        modifier = Modifier.weight(1f),
+                        colors = if (bulkMode) ButtonDefaults.outlinedButtonColors(
+                            containerColor = KhpColors.Lime, contentColor = Color.Black,
+                        ) else ButtonDefaults.outlinedButtonColors(),
+                    ) { Text(stringResource(R.string.bulk), fontWeight = FontWeight.Bold) }
+                }
+                if (bulkMode) {
+                    OutlinedTextField(
+                        value = bulkNamesText,
+                        onValueChange = { bulkNamesText = it; errorRes = null },
+                        modifier = Modifier.fillMaxWidth().height(160.dp),
+                        label = { Text(stringResource(R.string.bulk_names_label)) },
+                        placeholder = { Text(stringResource(R.string.bulk_names_hint)) },
+                        singleLine = false,
+                        maxLines = 8,
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = name, onValueChange = { name = it; errorRes = null },
+                        modifier = Modifier.fillMaxWidth().height(60.dp),
+                        label = { Text(stringResource(R.string.key_name) + " *") },
+                        placeholder = { Text(stringResource(R.string.key_name)) },
+                        singleLine = true,
+                    )
+                }
                 Text(stringResource(R.string.preset), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 presets.forEach { preset ->
                     PresetRow(
@@ -3319,35 +3707,41 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                 ) {
                     Text(stringResource(R.string.edit_presets), color = KhpColors.Lime)
                 }
-                Text(stringResource(R.string.custom), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                // v1.0.13: Custom GB + Custom price share ONE row (half
-                // width each) — saves a whole field height.
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = customGb,
-                        onValueChange = { customGb = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { gbFocused = it.isFocused },
-                        label = { Text(stringResource(R.string.custom_gb)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
+                // v1.0.16 (Phase 2, item 4): Bulk is preset-only — the
+                // Custom GB / price / date fields are hidden in Bulk
+                // mode (one preset covers every key); Single mode
+                // keeps them exactly as before.
+                if (!bulkMode) {
+                    Text(stringResource(R.string.custom), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    // v1.0.13: Custom GB + Custom price share ONE row (half
+                    // width each) — saves a whole field height.
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = customGb,
+                            onValueChange = { customGb = it.filter { c -> c.isDigit() } },
+                            modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { gbFocused = it.isFocused },
+                            label = { Text(stringResource(R.string.custom_gb)) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            enabled = !customDisabled,
+                        )
+                        OutlinedTextField(
+                            value = customPrice,
+                            onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
+                            modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { priceFocused = it.isFocused },
+                            label = { Text(stringResource(R.string.custom_price)) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            enabled = !customDisabled,
+                        )
+                    }
+                    DatePickerField(
+                        dateMs = customDateMs,
                         enabled = !customDisabled,
-                    )
-                    OutlinedTextField(
-                        value = customPrice,
-                        onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { priceFocused = it.isFocused },
-                        label = { Text(stringResource(R.string.custom_price)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        enabled = !customDisabled,
+                        onDatePicked = { customDateMs = it },
+                        compact = true,
                     )
                 }
-                DatePickerField(
-                    dateMs = customDateMs,
-                    enabled = !customDisabled,
-                    onDatePicked = { customDateMs = it },
-                    compact = true,
-                )
                 // v1.0.9: Credit on ONE line — "Credit - customer pays later".
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -3393,9 +3787,14 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         },
         confirmButton = {
             Button(
-                onClick = { create() },
+                onClick = { if (bulkMode) createBulk() else create() },
                 colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-            ) { Text(stringResource(R.string.create_and_copy), fontWeight = FontWeight.Bold) }
+            ) {
+                Text(
+                    stringResource(if (bulkMode) R.string.bulk_create else R.string.create_and_copy),
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
@@ -4141,6 +4540,10 @@ private fun ServerMenuDialog(
     onTogglePin: () -> Unit,
     onServerBackup: () -> Unit,
     onDeleteServer: () -> Unit,
+    // v1.0.16 (item 9): "Delete expired keys" moved here from the
+    // removed top ⋮ menu — same confirm dialog, count shown first.
+    expiredCount: Int = 0,
+    onDeleteExpired: (Int) -> Unit = {},
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -4180,6 +4583,12 @@ private fun ServerMenuDialog(
                     )
                 }
                 MenuRow(text = stringResource(R.string.backup_title), textColor = KhpColors.OnBackground, onClick = onServerBackup)
+                // v1.0.16 (item 9): moved here from the removed top ⋮
+                // menu — only shown when this server HAS expired keys,
+                // exactly as the old menu did.
+                if (expiredCount > 0) {
+                    MenuRow(text = stringResource(R.string.delete_expired_keys), textColor = KhpColors.OnBackground, onClick = { onDeleteExpired(expiredCount) })
+                }
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDeleteServer)
             }
         }
@@ -4429,6 +4838,13 @@ private fun SettingsScreen(
     onUpdateAvailable: (AppUpdate.ReleaseInfo) -> Unit,
     /** v1.0.13: a manual check that finds a newer release with no APK. */
     onUpdateNoAsset: (AppUpdate.ReleaseInfo) -> Unit,
+    /**
+     * v1.0.16 (Phase 3, item 3): ask for the notification permission
+     * when the user turns server-down alerts on without it (Android
+     * 13+). The launcher lives in AppNav; granting it enables the
+     * toggle there.
+     */
+    onRequestNotificationPermission: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as App
@@ -4436,10 +4852,16 @@ private fun SettingsScreen(
     // v1.0.15: when the last backup was actually sent (for the
     // "Last sent: ..." line under "Backup now").
     val lastBackupSentAt by vm.lastBackupSentAt.collectAsState()
-    // v1.0.4: App Lock (PIN) state.
+            // v1.0.4: App Lock (PIN) state.
     var lockEnabled by remember { mutableStateOf(App.isAppLockEnabled(app)) }
     var showSetPin by remember { mutableStateOf(false) }
     var showEnterPin by remember { mutableStateOf(false) }
+    // v1.0.16 (Phase 2, item 3): fingerprint unlock — default OFF,
+    // shown only while the lock is on (no lock, nothing to unlock).
+    var fingerprintEnabled by remember { mutableStateOf(App.isFingerprintUnlockEnabled(app)) }
+    val biometricAvailable = remember {
+        fingerprintCanBeOffered(biometricState(context), Build.VERSION.SDK_INT)
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -4481,11 +4903,85 @@ private fun SettingsScreen(
                     },
                 )
             }
+            // v1.0.16 (Phase 2, item 3): fingerprint unlock — only
+            // while the lock is on. The switch is offered only when
+            // the device can do it (API 28+ with an enrolled
+            // fingerprint); otherwise the row explains why. Turning it
+            // off returns to PIN-only; the PIN hash is never touched.
+            if (lockEnabled) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.fingerprint_unlock), fontSize = 16.sp)
+                        Text(
+                            stringResource(
+                                if (biometricAvailable) R.string.fingerprint_hint
+                                else R.string.fingerprint_not_enrolled,
+                            ),
+                            fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                    Switch(
+                        checked = fingerprintEnabled,
+                        enabled = biometricAvailable,
+                        onCheckedChange = { want ->
+                            fingerprintEnabled = want
+                            App.setFingerprintUnlockEnabled(app, want)
+                        },
+                    )
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.hide_expired), fontSize = 16.sp)
                 }
                 Switch(checked = hideExpired, onCheckedChange = onToggleHideExpired)
+            }
+            Spacer(Modifier.height(16.dp))
+            // v1.0.16 (Phase 3, Settings): one Alerts section, three
+            // independent toggles. Leak covers the usage-alert
+            // notifications as a group (leak + near-limit + fast-use);
+            // GB-out covers the prediction badges + their
+            // notifications; server-down covers the 30-minute health
+            // worker. Server-down needs the notification permission on
+            // Android 13+: turning it on without the permission asks
+            // for it first, and the toggle stays off if denied.
+            Text(stringResource(R.string.alerts_title), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            val leakAlertsEnabled by vm.leakAlertsEnabled.collectAsState()
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.alert_leak_toggle), fontSize = 16.sp)
+                    Text(stringResource(R.string.alert_leak_toggle_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                }
+                Switch(checked = leakAlertsEnabled, onCheckedChange = { vm.setLeakAlertsEnabled(it) })
+            }
+            val gbPredictionEnabled by vm.gbPredictionEnabled.collectAsState()
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.alert_gb_prediction), fontSize = 16.sp)
+                    Text(stringResource(R.string.alert_gb_prediction_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                }
+                Switch(checked = gbPredictionEnabled, onCheckedChange = { vm.setGbPredictionEnabled(it) })
+            }
+            val serverDownEnabled by vm.serverDownAlertsEnabled.collectAsState()
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.alert_server_down), fontSize = 16.sp)
+                    Text(stringResource(R.string.alert_server_down_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                }
+                Switch(
+                    checked = serverDownEnabled,
+                    onCheckedChange = { want ->
+                        if (want && !canPostNotifications(context)) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                onRequestNotificationPermission()
+                            } else {
+                                vm.setServerDownAlertsEnabled(true)
+                            }
+                        } else {
+                            vm.setServerDownAlertsEnabled(want)
+                        }
+                    },
+                )
             }
             Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.key_presets), fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -4532,7 +5028,7 @@ private fun SettingsScreen(
                         checked = settings.enabled,
                         onCheckedChange = { want ->
                             save(settings.copy(enabled = want))
-                            if (want) scheduleAutoBackup(context) else cancelAutoBackup(context)
+                            if (want) scheduleAutoBackup(context, settings.backupHour) else cancelAutoBackup(context)
                         },
                     )
                 }
@@ -4560,6 +5056,44 @@ private fun SettingsScreen(
                     fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                // v1.0.16 (Phase 2, item 2): backup hour — tap to pick
+                // the hour the daily backup is sent (minutes fixed at
+                // :00). A change saves the hour and, while the backup
+                // is enabled, re-enqueues the work so the next run
+                // lands on the chosen hour.
+                var showBackupHourPicker by remember { mutableStateOf(false) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { showBackupHourPicker = true }
+                        .padding(vertical = 8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.backup_time), fontSize = 16.sp)
+                        Text(
+                            stringResource(R.string.backup_time_hint),
+                            fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                    Text(
+                        String.format(Locale.US, "%02d:00", settings.backupHour),
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
+                    )
+                }
+                if (showBackupHourPicker) {
+                    BackupHourPickerDialog(
+                        currentHour = settings.backupHour,
+                        onDismiss = { showBackupHourPicker = false },
+                        onConfirm = { hour ->
+                            showBackupHourPicker = false
+                            if (hour != settings.backupHour) {
+                                val next = settings.copy(backupHour = hour)
+                                save(next)
+                                if (next.enabled) rescheduleAutoBackup(context, hour)
+                            }
+                        },
+                    )
+                }
                 // v1.0.11: two bots — one (bot token + chat ID) entry per
                 // bot; each bot sends the backup to its paired chat ID.
                 // "+ Add bot" appends another empty entry. v1.0.15: the
@@ -4699,6 +5233,45 @@ private fun SettingsScreen(
             )
         }
     }
+}
+
+/**
+ * v1.0.16 (Phase 2, item 2): pick the daily backup hour. Material3
+ * TimePicker, 24-hour clock, hour only — the minutes are fixed at
+ * :00 (said in the dialog text) and ignored on confirm.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BackupHourPickerDialog(
+    currentHour: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    val state = rememberTimePickerState(
+        initialHour = currentHour.coerceIn(0, 23),
+        initialMinute = 0,
+        is24Hour = true,
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.backup_time), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                TimePicker(state = state)
+                Text(
+                    stringResource(R.string.backup_time_minutes_note),
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(state.hour) },
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+            ) { Text(stringResource(R.string.save), fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
 }
 
 /** v1.0.4: set a new 4-digit PIN (PIN + confirm must match). */

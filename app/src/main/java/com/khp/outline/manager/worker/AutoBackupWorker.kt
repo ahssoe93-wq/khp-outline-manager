@@ -86,10 +86,47 @@ class AutoBackupWorker(
 /** Unique periodic-work name (stable — the UI wave uses it to cancel). */
 const val AUTO_BACKUP_UNIQUE_WORK_NAME = "khp-auto-backup"
 
-/** Enqueue the daily auto-backup (KEEP: never duplicates the schedule). */
+/**
+ * v1.0.16 (Phase 2, item 2): the default daily backup hour, local
+ * time — 09:00. Before this the schedule had no fixed hour (the first
+ * run landed ~24h after the toggle); 09:00 is the new default for a
+ * fresh enable, and an already-running schedule is untouched until
+ * the toggle or the hour changes.
+ */
+const val DEFAULT_BACKUP_HOUR = 9
+
+/**
+ * v1.0.16 (Phase 2, item 2): millis from [nowMs] until the next
+ * occurrence of [hour]:00 local time. The next occurrence is strictly
+ * in the future — when now is exactly on the hour (or past it), the
+ * answer is tomorrow at that hour. Out-of-range hours are clamped to
+ * 0-23. Pure / unit-testable.
+ */
+fun millisUntilNextBackupHour(hour: Int, nowMs: Long): Long {
+    val h = hour.coerceIn(0, 23)
+    val target = java.util.Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(java.util.Calendar.HOUR_OF_DAY, h)
+        set(java.util.Calendar.MINUTE, 0)
+        set(java.util.Calendar.SECOND, 0)
+        set(java.util.Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val next = if (target <= nowMs) target + 24L * 60 * 60 * 1000 else target
+    return next - nowMs
+}
+
+/**
+ * Enqueue the daily auto-backup (KEEP: never duplicates the schedule).
+ * The first run lands on the next [hour]:00 local time, then every
+ * 24h after that. No-arg callers get the default hour.
+ */
 @Suppress("DEPRECATION") // (long, TimeUnit) ctor avoids java.time on minSdk 24
-fun scheduleAutoBackup(context: Context) {
+fun scheduleAutoBackup(context: Context, hour: Int = DEFAULT_BACKUP_HOUR) {
     val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(24, TimeUnit.HOURS)
+        .setInitialDelay(
+            millisUntilNextBackupHour(hour, System.currentTimeMillis()),
+            TimeUnit.MILLISECONDS,
+        )
         .setConstraints(
             Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -101,6 +138,18 @@ fun scheduleAutoBackup(context: Context) {
         ExistingPeriodicWorkPolicy.KEEP,
         request,
     )
+}
+
+/**
+ * v1.0.16 (Phase 2, item 2): move the daily backup to a new hour.
+ * KEEP alone would ignore the new request while the old work still
+ * exists, so the old work is cancelled first and the new request is
+ * then enqueued with KEEP (still a single unique work, never a
+ * duplicate). The next run lands on the next [hour]:00.
+ */
+fun rescheduleAutoBackup(context: Context, hour: Int) {
+    cancelAutoBackup(context)
+    scheduleAutoBackup(context, hour)
 }
 
 /** Cancel the daily auto-backup. */

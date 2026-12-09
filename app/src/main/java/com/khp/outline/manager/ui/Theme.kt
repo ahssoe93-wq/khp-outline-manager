@@ -33,6 +33,12 @@ object KhpColors {
     val OnBackground: Color get() = if (dark) Color(0xFFF2F2F2) else Color(0xFF1A1A1A)
     val OnSurfaceMuted: Color get() = if (dark) Color(0xFFB3B3B3) else Color(0xFF6B6B6B)
     val Amber: Color get() = Color(0xFFFBBF24)
+    /** v1.0.16 (item 7): TG / VB pills — purple with white text. */
+    val Purple = Color(0xFF9C27B0)
+    /** v1.0.16 (item 8): Credit pill — solid pink with white text. */
+    val Pink = Color(0xFFE91E63)
+    /** v1.0.16 (item 3): 'FROM JP' pill — blue with white text. */
+    val Blue = Color(0xFF3B82F6)
     val Red: Color get() = if (dark) Color(0xFFF87171) else Color(0xFFDC2626)
     val Navy = Color(0xFF121945)
 }

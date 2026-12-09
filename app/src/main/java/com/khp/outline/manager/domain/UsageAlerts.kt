@@ -34,7 +34,7 @@ data class UsageRow(
 /** Last-seen traffic for one key (the baseline the jump is measured from). */
 data class UsageSnapshot(val trafficBytes: Long, val timestampMs: Long)
 
-enum class UsageAlertReason { NearLimit, FastUse }
+enum class UsageAlertReason { NearLimit, FastUse, Leak }
 
 data class UsageAlert(
     val serverId: String,
@@ -91,9 +91,15 @@ interface UsageSnapshotStore {
 }
 
 /** SharedPreferences-backed store (one string value per key). */
-class SharedPrefsUsageSnapshotStore(context: Context) : UsageSnapshotStore {
+class SharedPrefsUsageSnapshotStore(
+    context: Context,
+    /** v1.0.16 Phase 3: the leak detective keeps its own baselines
+     *  (last refresh, 30-minute window) apart from the 3-hour
+     *  fast-use baselines — same shape, separate file. */
+    prefsName: String = PREFS_NAME,
+) : UsageSnapshotStore {
     private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     override fun get(serverId: String, keyId: String): UsageSnapshot? {
         val raw = prefs.getString(usageSnapshotKey(serverId, keyId), null) ?: return null
@@ -116,6 +122,9 @@ class SharedPrefsUsageSnapshotStore(context: Context) : UsageSnapshotStore {
 
     companion object {
         const val PREFS_NAME = "khp_usage_snapshots"
+
+        /** v1.0.16 (Phase 3, item 1): leak baselines (last refresh). */
+        const val LEAK_PREFS_NAME = "khp_leak_snapshots"
     }
 }
 

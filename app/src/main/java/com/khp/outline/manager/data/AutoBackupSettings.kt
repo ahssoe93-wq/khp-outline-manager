@@ -25,10 +25,18 @@ import androidx.security.crypto.MasterKey
  * entry 2 = (old token, old chat 2), blank chat IDs dropped. The old
  * keys are never deleted on load. Once saved, [KEY_ENTRIES] wins.
  *
+ * v1.0.16 (Phase 2, item 2): [backupHour] — the hour (0-23, local
+ * time) the daily backup is sent, minutes fixed at :00. Older saved
+ * settings have no hour key: they load as [DEFAULT_BACKUP_HOUR]
+ * (09:00 — before this the schedule had no fixed hour at all, the
+ * first run landing ~24h after the toggle, so 09:00 is the new
+ * default, not a change to any already-running schedule: a running
+ * schedule is only re-enqueued when the toggle or the hour changes).
  * The UI wave reads/writes these through [loadAutoBackupSettings] /
  * [saveAutoBackupSettings] and (un)schedules the worker with
  * [com.khp.outline.manager.worker.scheduleAutoBackup] /
- * [com.khp.outline.manager.worker.cancelAutoBackup].
+ * [com.khp.outline.manager.worker.cancelAutoBackup] /
+ * [com.khp.outline.manager.worker.rescheduleAutoBackup].
  */
 
 /** One backup bot: its token and the chat ID it sends to. */
@@ -45,6 +53,8 @@ data class AutoBackupEntry(
 data class AutoBackupSettings(
     val enabled: Boolean = false,
     val entries: List<AutoBackupEntry> = DEFAULT_ENTRIES,
+    /** v1.0.16 (Phase 2, item 2): daily backup hour, local time, 0-23, minutes fixed at :00. */
+    val backupHour: Int = DEFAULT_BACKUP_HOUR,
 ) {
     companion object {
         /** Encrypted prefs file name. */
@@ -52,6 +62,12 @@ data class AutoBackupSettings(
 
         /** Storage keys (stable — do not rename; the worker reads them). */
         const val KEY_ENABLED = "auto_backup_enabled"
+
+        /** v1.0.16: daily backup hour (0-23). Absent in older saves = default. */
+        const val KEY_BACKUP_HOUR = "auto_backup_hour"
+
+        /** v1.0.16: the default backup hour — 09:00 local time. */
+        const val DEFAULT_BACKUP_HOUR = 9
 
         /** v1.0.11: JSON array of {token, chat} objects, see [encodeBackupEntries]. */
         const val KEY_ENTRIES = "auto_backup_entries"
@@ -230,6 +246,12 @@ private fun autoBackupPrefs(context: Context): SharedPreferences {
 fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
     val prefs = autoBackupPrefs(context)
     val enabled = prefs.getBoolean(AutoBackupSettings.KEY_ENABLED, false)
+    // v1.0.16: the backup hour — absent in older saves loads as the
+    // default (09:00); out-of-range values are clamped, never trusted.
+    val backupHour = prefs.getInt(
+        AutoBackupSettings.KEY_BACKUP_HOUR,
+        AutoBackupSettings.DEFAULT_BACKUP_HOUR,
+    ).coerceIn(0, 23)
     // v1.0.11 entries key wins when present.
     val entriesJson = prefs.getString(AutoBackupSettings.KEY_ENTRIES, null)
     if (entriesJson != null) {
@@ -237,6 +259,7 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         return AutoBackupSettings(
             enabled = enabled,
             entries = entries.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
+            backupHour = backupHour,
         )
     }
     // No entries yet: migrate the old single-token keys if they exist.
@@ -245,7 +268,11 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         prefs.contains(AutoBackupSettings.KEY_CHAT_ID_1) ||
         prefs.contains(AutoBackupSettings.KEY_CHAT_ID_2)
     if (!hasLegacy) {
-        return AutoBackupSettings(enabled = enabled, entries = AutoBackupSettings.DEFAULT_ENTRIES)
+        return AutoBackupSettings(
+            enabled = enabled,
+            entries = AutoBackupSettings.DEFAULT_ENTRIES,
+            backupHour = backupHour,
+        )
     }
     val migrated = migrateLegacyToEntries(
         botToken = prefs.getString(AutoBackupSettings.KEY_BOT_TOKEN, "").orEmpty(),
@@ -255,6 +282,7 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
     return AutoBackupSettings(
         enabled = enabled,
         entries = migrated.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
+        backupHour = backupHour,
     )
 }
 
@@ -262,6 +290,7 @@ fun saveAutoBackupSettings(context: Context, settings: AutoBackupSettings) {
     // Only the new entries key is written; legacy keys are left untouched.
     autoBackupPrefs(context).edit()
         .putBoolean(AutoBackupSettings.KEY_ENABLED, settings.enabled)
+        .putInt(AutoBackupSettings.KEY_BACKUP_HOUR, settings.backupHour.coerceIn(0, 23))
         .putString(
             AutoBackupSettings.KEY_ENTRIES,
             encodeBackupEntries(settings.entries.map { it.trimmed() }),

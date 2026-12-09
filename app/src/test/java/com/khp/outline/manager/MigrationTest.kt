@@ -11,6 +11,7 @@ import androidx.sqlite.db.SupportSQLiteStatement
 import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.MIGRATION_2_3
 import com.khp.outline.manager.data.MIGRATION_3_4
+import com.khp.outline.manager.data.MIGRATION_5_6
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -164,5 +165,59 @@ class MigrationTest {
         MIGRATION_3_4.migrate(recording)
         assertEquals(1, recording.sql.size)
         assertEquals("ALTER TABLE keys ADD COLUMN movedFromServer TEXT", recording.sql[0])
+    }
+
+    // ---------- v1.0.16 Phase 3: migration 5 -> 6 (usage_samples) ----------
+
+    @Test
+    fun migrationIs5To6() {
+        assertEquals(5, MIGRATION_5_6.startVersion)
+        assertEquals(6, MIGRATION_5_6.endVersion)
+    }
+
+    @Test
+    fun databaseExposesUsageSampleDao() {
+        assertTrue(AppDatabase::class.java.methods.any { it.name == "usageSampleDao" })
+        assertEquals(6, MIGRATION_5_6.endVersion)
+    }
+
+    @Test
+    fun migration5To6CreatesUsageSamplesOnly() {
+        val recording = RecordingDb()
+        MIGRATION_5_6.migrate(recording)
+        assertEquals(2, recording.sql.size)
+        assertTrue(recording.sql[0].startsWith("CREATE TABLE IF NOT EXISTS `usage_samples`"))
+        assertTrue(recording.sql[1].startsWith("CREATE INDEX IF NOT EXISTS `index_usage_samples_serverId_keyId_timestampMs`"))
+    }
+
+    @Test
+    fun usageSamplesCreateTableMatchesEntity() {
+        val recording = RecordingDb()
+        MIGRATION_5_6.migrate(recording)
+        val create = recording.sql[0]
+        // Every UsageSampleEntity field, with Room's exact type /
+        // nullability, plus the composite primary key.
+        assertTrue(create.contains("`serverId` TEXT NOT NULL"))
+        assertTrue(create.contains("`keyId` TEXT NOT NULL"))
+        assertTrue(create.contains("`timestampMs` INTEGER NOT NULL"))
+        assertTrue(create.contains("`trafficBytes` INTEGER NOT NULL"))
+        assertTrue(create.contains("PRIMARY KEY(`serverId`, `keyId`, `timestampMs`)"))
+        assertTrue(recording.sql[1].contains("ON `usage_samples` (`serverId`, `keyId`, `timestampMs`)"))
+    }
+
+    @Test
+    fun usageSamplesCreateTableIsByteIdenticalToRoomsOwn() {
+        // Tripwire: the migration's CREATE TABLE must be exactly what
+        // Room itself generates for UsageSampleEntity (see the
+        // generated AppDatabase_Impl.createAllTables).
+        val recording = RecordingDb()
+        MIGRATION_5_6.migrate(recording)
+        assertEquals(
+            "CREATE TABLE IF NOT EXISTS `usage_samples` (`serverId` TEXT NOT NULL, " +
+                "`keyId` TEXT NOT NULL, `timestampMs` INTEGER NOT NULL, " +
+                "`trafficBytes` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`serverId`, `keyId`, `timestampMs`))",
+            recording.sql[0],
+        )
     }
 }

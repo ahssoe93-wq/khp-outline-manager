@@ -16,9 +16,28 @@ import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.data.SharedPrefsAlertLastSentStore
 import com.khp.outline.manager.data.UpdateChecker
+import com.khp.outline.manager.data.UsageSampleEntity
 import com.khp.outline.manager.data.loadAutoBackupSettings
+import com.khp.outline.manager.data.postKeyAlertNotification
+import com.khp.outline.manager.domain.AlertKind
 import com.khp.outline.manager.domain.AppUpdate
+import com.khp.outline.manager.domain.BulkCreateResult
+import com.khp.outline.manager.domain.GB_PREDICTION_MAX_AGE_MS
+import com.khp.outline.manager.domain.PendingAlert
+import com.khp.outline.manager.domain.UsageAlertReason
+import com.khp.outline.manager.domain.UsageFormat
+import com.khp.outline.manager.domain.UsageSamplePoint
+import com.khp.outline.manager.domain.UsageSnapshot
+import com.khp.outline.manager.domain.checkLeaks
+import com.khp.outline.manager.domain.dayStartMs
+import com.khp.outline.manager.domain.filterAlertsDue
+import com.khp.outline.manager.domain.isGbOutWarning
+import com.khp.outline.manager.domain.planBulkCreate
+import com.khp.outline.manager.domain.predictDaysLeft
+import com.khp.outline.manager.domain.recordLeakBaselines
+import com.khp.outline.manager.domain.usageSnapshotKey
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.KeyPresets
@@ -27,14 +46,17 @@ import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageAlert
 import com.khp.outline.manager.domain.UsageRow
 import com.khp.outline.manager.domain.checkAndRecordAlerts
-import com.khp.outline.manager.domain.dayStartMs
 import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
 import com.khp.outline.manager.repository.OutlineRepository.MoveResult
+import com.khp.outline.manager.widget.refreshKhpWidget
 import com.khp.outline.manager.worker.COMBINED_BACKUP_SERVER_NAME
+import com.khp.outline.manager.worker.cancelServerHealth
+import com.khp.outline.manager.worker.scheduleServerHealth
 import com.khp.outline.manager.worker.sendAllServerBackups
+import com.khp.outline.manager.worker.updateWidgetReachability
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,11 +114,14 @@ fun isUpdateBannerVisible(release: AppUpdate.ReleaseInfo?, dismissed: Boolean): 
 
 /**
  * v1.0.14: the visible pills on a key card, in FIXED slot order —
- * slot 1 TG/VB, slot 2 Credit (unpaid only), slot 3 'Moved from …',
- * slot 4 Disabled. The card renders empty slots 1–2 as invisible
- * placeholders so the later slots stay aligned across cards (a
- * disabled key that also has TG/VB/Credit shows its pills PLUS
- * Disabled, in the same slots as an enabled key).
+ * slot 1 TG/VB, slot 2 Credit (unpaid only), slot 3 'FROM …',
+ * slot 4 Disabled. v1.0.16: the card renders ONLY the pills that are
+ * present, packed close together — the old invisible placeholder
+ * pills left a big empty gap between two visible pills (TG in slot 1
+ * and OFF in slot 4, with two invisible pills between them). The
+ * group is right-aligned, so a pill's position against the card's
+ * right edge never moves — a Credit-only card still shows Credit in
+ * its usual place.
  */
 enum class KeyCardPill { TG, VB, CREDIT, MOVED_FROM, DISABLED }
 
@@ -144,6 +169,16 @@ const val PREFS_LAST_SELECTED_SERVER_ID = "last_selected_server_id"
 
 /** v1.0.15 (item 13): last successful backup-send time, in "khp_prefs". */
 const val PREFS_LAST_BACKUP_SENT_AT_MS = "last_backup_sent_at_ms"
+
+/** v1.0.16 (item 9): Exp suffix in key names, in "khp_prefs" — true = show. */
+const val PREFS_SHOW_EXP_SUFFIX = "show_exp_suffix"
+
+/**
+ * v1.0.16 (item 10): server tabs split the full width equally when
+ * 2–4 servers are pinned; 1 pinned shows no tabs at all, 5+ keep the
+ * fixed-size sideways-scrolling tabs. Pure, unit-tested.
+ */
+fun tabsUseEqualWidth(pinnedCount: Int): Boolean = pinnedCount in 2..4
 
 /**
  * v1.0.15 (item 8): restore the last-selected server ONLY if that
@@ -258,6 +293,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         App.setHideExpired(getApplication(), hide)
     }
 
+    /**
+     * v1.0.16 (item 9): Exp dates in key names — ON (default) shows the
+     * full `_Exp_D_M_YYYY` suffix, OFF plain names only. ONE toggle for
+     * ALL servers, saved in SharedPreferences "khp_prefs". The
+     * per-card "Exp dd/mm/yyyy" line is NOT affected — it stays visible
+     * in both states.
+     */
+    private val _showExpSuffix = MutableStateFlow(true)
+    val showExpSuffix: StateFlow<Boolean> = _showExpSuffix.asStateFlow()
+
+    fun setShowExpSuffix(show: Boolean) {
+        _showExpSuffix.value = show
+        getApplication<Application>().getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREFS_SHOW_EXP_SUFFIX, show).apply()
+    }
+
     /** v1.0.3: whether the last refresh of the selected server reached it. */
     private val _serverReachable = MutableStateFlow<Boolean?>(null)
     val serverReachable: StateFlow<Boolean?> = _serverReachable.asStateFlow()
@@ -341,6 +392,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val usageSnapshotStore by lazy { SharedPrefsUsageSnapshotStore(getApplication()) }
 
     /**
+     * v1.0.16 (Phase 3, item 1): the leak detective's own baselines
+     * (last refresh, 30-minute window) — a separate prefs file from
+     * the 3-hour fast-use baselines above.
+     */
+    private val leakSnapshotStore by lazy {
+        SharedPrefsUsageSnapshotStore(
+            getApplication(),
+            SharedPrefsUsageSnapshotStore.LEAK_PREFS_NAME,
+        )
+    }
+
+    /** v1.0.16 (Phase 3): last-notified day per key + condition. */
+    private val alertLastSentStore by lazy { SharedPrefsAlertLastSentStore(getApplication()) }
+
+    /**
+     * v1.0.16 (Phase 3, item 2): days of GB left per key
+     * ("serverId/keyId" -> days) — ONLY keys at <= 7 days. The card
+     * shows the red badge when its key is in this map.
+     */
+    private val _gbOutDaysByKey = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val gbOutDaysByKey: StateFlow<Map<String, Int>> = _gbOutDaysByKey.asStateFlow()
+
+    /**
+     * v1.0.16 (Phase 3, Settings): the three alert toggles — each
+     * independent. Leak covers the usage-alert notifications as a
+     * group (leak + near-limit + fast-use); GB-out covers the
+     * prediction badges + their notifications; server-down covers
+     * the 30-minute health worker.
+     */
+    private val _leakAlertsEnabled = MutableStateFlow(App.isLeakAlertsEnabled(app))
+    val leakAlertsEnabled: StateFlow<Boolean> = _leakAlertsEnabled.asStateFlow()
+
+    private val _gbPredictionEnabled = MutableStateFlow(App.isGbPredictionEnabled(app))
+    val gbPredictionEnabled: StateFlow<Boolean> = _gbPredictionEnabled.asStateFlow()
+
+    private val _serverDownAlertsEnabled = MutableStateFlow(App.isServerDownAlertsEnabled(app))
+    val serverDownAlertsEnabled: StateFlow<Boolean> = _serverDownAlertsEnabled.asStateFlow()
+
+    fun setLeakAlertsEnabled(enabled: Boolean) {
+        _leakAlertsEnabled.value = enabled
+        App.setLeakAlertsEnabled(getApplication(), enabled)
+    }
+
+    fun setGbPredictionEnabled(enabled: Boolean) {
+        _gbPredictionEnabled.value = enabled
+        App.setGbPredictionEnabled(getApplication(), enabled)
+        if (!enabled) _gbOutDaysByKey.value = emptyMap()
+    }
+
+    fun setServerDownAlertsEnabled(enabled: Boolean) {
+        _serverDownAlertsEnabled.value = enabled
+        val application = getApplication<Application>()
+        App.setServerDownAlertsEnabled(application, enabled)
+        if (enabled) scheduleServerHealth(application) else cancelServerHealth(application)
+    }
+
+    /**
      * v1.0.14: no-op now — [salesToday] is derived live from the ledger
      * flow, so there is nothing to load. Kept so existing call sites
      * need no change.
@@ -360,6 +468,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * v1.0.7: usage alerts, once per refresh. Reads the cached keys so it
      * also works when the refresh itself failed (offline).
+     *
+     * v1.0.16 (Phase 3): the leak detective + GB-out prediction ride
+     * on the same refresh — no new polling loop, no new network call:
+     * - Near-limit + 5 GB / 3 h fast-use: [checkAndRecordAlerts]
+     *   (existing, reused).
+     * - Leak (5 GB in 30 min): [checkLeaks] reads the previous
+     *   refresh's baselines FIRST, then they are re-recorded — the
+     *   leak delta is always "since the last refresh".
+     * - GB-out: one usage sample per key per refresh (pruned past 14
+     *   days); the daily rate over the samples gives days left, and
+     *   <= 7 days lands in [_gbOutDaysByKey] for the card badge.
+     * - Notifications: each firing condition notifies at most once
+     *   per key per day ([notifyKeyAlerts]); the in-app warning row
+     *   itself is NOT throttled.
+     * All of it runs on Dispatchers.IO.
      */
     fun checkUsageAlerts(serverId: String? = null) {
         viewModelScope.launch {
@@ -375,10 +498,148 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     rows += UsageRow(server.id, key.keyId, key.name, key.trafficBytes, key.dataLimitBytes)
                 }
             }
-            _usageAlerts.value = withContext(Dispatchers.IO) {
-                checkAndRecordAlerts(rows, usageSnapshotStore)
+            val now = System.currentTimeMillis()
+            val leakEnabled = _leakAlertsEnabled.value
+            val gbEnabled = _gbPredictionEnabled.value
+            withContext(Dispatchers.IO) {
+                // Leak check FIRST — it reads the previous refresh's
+                // baselines; re-recording happens right after.
+                val leakSnapshots = rows.mapNotNull { row ->
+                    leakSnapshotStore.get(row.serverId, row.keyId)
+                        ?.let { usageSnapshotKey(row.serverId, row.keyId) to it }
+                }.toMap()
+                val leakAlerts = if (leakEnabled) checkLeaks(rows, leakSnapshots, now) else emptyList()
+                recordLeakBaselines(rows, leakSnapshotStore, now)
+                // The 3-hour fast-use baselines, for the jump sizes in
+                // the notification bodies — read before the check below
+                // replaces them.
+                val usageSnapshots = rows.mapNotNull { row ->
+                    usageSnapshotStore.get(row.serverId, row.keyId)
+                        ?.let { usageSnapshotKey(row.serverId, row.keyId) to it }
+                }.toMap()
+                val alerts = checkAndRecordAlerts(rows, usageSnapshotStore, now) + leakAlerts
+                _usageAlerts.value = alerts
+
+                // GB-out prediction: record one sample per key, prune
+                // old ones, then rate -> days left for every key with
+                // a limit (one query for all recent samples).
+                var predictions = emptyMap<String, Int>()
+                if (gbEnabled) {
+                    val samples = rows.mapNotNull { row ->
+                        row.trafficBytes?.let {
+                            UsageSampleEntity(row.serverId, row.keyId, now, it)
+                        }
+                    }
+                    if (samples.isNotEmpty()) app.db.usageSampleDao().insertAll(samples)
+                    app.db.usageSampleDao().deleteOlderThan(now - GB_PREDICTION_MAX_AGE_MS)
+                    val recent = app.db.usageSampleDao()
+                        .getSince(now - GB_PREDICTION_MAX_AGE_MS)
+                        .groupBy { "${it.serverId}/${it.keyId}" }
+                    val byKey = mutableMapOf<String, Int>()
+                    for (row in rows) {
+                        val limit = row.dataLimitBytes ?: continue
+                        val traffic = row.trafficBytes ?: continue
+                        val points = recent["${row.serverId}/${row.keyId}"]
+                            ?.map { UsageSamplePoint(it.timestampMs, it.trafficBytes) }
+                            ?: emptyList()
+                        val days = predictDaysLeft(limit, traffic, points, now) ?: continue
+                        if (isGbOutWarning(days)) byKey["${row.serverId}/${row.keyId}"] = days
+                    }
+                    predictions = byKey
+                }
+                _gbOutDaysByKey.value = predictions
+
+                // Notifications, once per key per day per condition.
+                notifyKeyAlerts(app, rows, alerts, leakSnapshots, usageSnapshots, predictions, leakEnabled, now)
             }
         }
+    }
+
+    /**
+     * v1.0.16 (Phase 3, item 1 + 2): build the notification list for
+     * this refresh's firing conditions, keep only the ones not already
+     * notified today, post them, and record today for them. The leak
+     * toggle covers the usage-alert notifications as a group (leak +
+     * near-limit + fast-use); GB-out notifications follow the
+     * prediction toggle. Runs on Dispatchers.IO (caller).
+     */
+    private fun notifyKeyAlerts(
+        app: App,
+        rows: List<UsageRow>,
+        alerts: List<UsageAlert>,
+        leakSnapshots: Map<String, UsageSnapshot>,
+        usageSnapshots: Map<String, UsageSnapshot>,
+        predictions: Map<String, Int>,
+        leakEnabled: Boolean,
+        nowMs: Long,
+    ) {
+        val pending = mutableListOf<PendingAlert>()
+        val rowsByKey = rows.associateBy { "${it.serverId}/${it.keyId}" }
+        for (alert in alerts) {
+            // The leak toggle covers the usage-alert notifications as
+            // a group (leak + near-limit + fast-use); the in-app
+            // warning row above is NOT gated — it always shows.
+            if (!leakEnabled) continue
+            val key = "${alert.serverId}/${alert.keyId}"
+            when (alert.reason) {
+                UsageAlertReason.NearLimit -> {
+                    // Usage + limit come from the cached rows — the
+                    // alert itself carries only ids + name.
+                    val row = rowsByKey[key]
+                    pending += PendingAlert(
+                        alert.serverId, alert.keyId, alert.keyName, AlertKind.NearLimit,
+                        arg1 = row?.trafficBytes?.let { UsageFormat.formatBytes(it) },
+                        arg2 = row?.dataLimitBytes?.let { UsageFormat.formatBytes(it) },
+                    )
+                }
+                UsageAlertReason.FastUse -> {
+                    val prev = usageSnapshots[key]
+                    val row = rowsByKey[key]
+                    val jump = if (prev != null && row?.trafficBytes != null) {
+                        row.trafficBytes!! - prev.trafficBytes
+                    } else null
+                    pending += PendingAlert(
+                        alert.serverId, alert.keyId, alert.keyName, AlertKind.FastUse,
+                        arg1 = jump?.let { UsageFormat.formatBytes(it) },
+                    )
+                }
+                UsageAlertReason.Leak -> {
+                    val prev = leakSnapshots[key]
+                    val row = rowsByKey[key]
+                    val jump = if (prev != null && row?.trafficBytes != null) {
+                        row.trafficBytes!! - prev.trafficBytes
+                    } else null
+                    val minutes = if (prev != null) {
+                        ((nowMs - prev.timestampMs) / 60_000L).toString()
+                    } else null
+                    pending += PendingAlert(
+                        alert.serverId, alert.keyId, alert.keyName, AlertKind.Leak,
+                        arg1 = jump?.let { UsageFormat.formatBytes(it) },
+                        arg2 = minutes,
+                    )
+                }
+            }
+        }
+        for ((key, days) in predictions) {
+            val parts = key.split("/")
+            if (parts.size != 2) continue
+            val row = rowsByKey[key]
+            pending += PendingAlert(
+                parts[0], parts[1],
+                row?.keyName ?: key,
+                AlertKind.GbOut, arg1 = days.toString(),
+            )
+        }
+        if (pending.isEmpty()) return
+        val todayStart = dayStartMs(nowMs)
+        val due = filterAlertsDue(pending, alertLastSentStore.getAll(), todayStart)
+        for (alert in due) postKeyAlertNotification(app, alert)
+        if (due.isNotEmpty()) alertLastSentStore.recordAlerted(due, todayStart)
+    }
+
+    /** v1.0.16 (Phase 3, item 4): nudge the home-screen widget after a refresh or a sale. */
+    private fun notifyWidgetChanged() {
+        refreshKhpWidget(getApplication())
     }
 
     private var keysJob: kotlinx.coroutines.Job? = null
@@ -389,6 +650,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val prefs = app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
         _lastBackupSentAt.value =
             lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_BACKUP_SENT_AT_MS, 0L))
+        // v1.0.16 (item 9): restore the Exp toggle — absent = ON.
+        _showExpSuffix.value = prefs.getBoolean(PREFS_SHOW_EXP_SUFFIX, true)
         // v1.0.15 (item 8): restore the last-selected server — but only
         // once the server list has loaded, and only if that server
         // still exists; an unknown id leaves All servers (null). The
@@ -478,6 +741,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _isRefreshing.value = false
             _serverReachable.value = result.isSuccess
             _serverReachableById.value = _serverReachableById.value + (serverId to result.isSuccess)
+            // v1.0.16 (Phase 3, item 4): the widget reads this cached
+            // reachability — never a live probe of its own.
+            updateWidgetReachability(getApplication(), serverId, result.isSuccess)
+            notifyWidgetChanged()
             if (result.isFailure) {
                 _toast.emit(ToastMsg(R.string.error_refresh))
             }
@@ -497,10 +764,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             for (server in servers.value) {
                 val ok = repo.refreshServer(server.id).isSuccess
                 reached[server.id] = ok
+                updateWidgetReachability(getApplication(), server.id, ok)
                 if (!ok) failed++
             }
             _serverReachableById.value = reached
             _isRefreshing.value = false
+            notifyWidgetChanged()
             if (failed > 0) _toast.emit(ToastMsg(R.string.error_refresh))
             checkUsageAlerts()
         }
@@ -590,6 +859,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _toast.emit(ToastMsg(R.string.key_created, listOf(display)))
                 }
                 loadSalesToday(serverId)
+                notifyWidgetChanged()
                 onCreated?.invoke(row)
             } else {
                 _toast.emit(ToastMsg(R.string.error_create_key))
@@ -630,6 +900,62 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** v1.0.8: the display row for a key just created (or already existing) — for Create & Copy. */
     suspend fun keyRowFor(serverId: String, keyId: String): KeyRow? = repo.getKeyRow(serverId, keyId)
+
+    /**
+     * v1.0.16 (Phase 2, item 4): create many keys at once from a list
+     * of names, one preset for all of them. [names] is the parsed list
+     * ([parseBulkNames] — one name per line, blanks dropped); the
+     * duplicate check runs here against the cached keys, so names
+     * that already exist on this server are skipped and reported, not
+     * created twice. Each name goes through the same single-key
+     * [repo.createKey] path (cache insert, no reload per key); ONE
+     * refresh of this server runs at the end, never one per key and
+     * never an all-server reload. [onDone] gets the counts for the
+     * end-of-run summary. The single-key [createKey] flow is
+     * untouched; while a bulk run is in flight the single-create
+     * guard ([_isCreatingKey]) blocks a concurrent single create.
+     */
+    fun createKeysBulk(
+        preset: KeyPreset,
+        names: List<String>,
+        isCredit: Boolean = false,
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
+        onDone: ((BulkCreateResult) -> Unit)? = null,
+    ) {
+        val serverId = _selectedServerId.value ?: return
+        if (_isCreatingKey.value) return
+        viewModelScope.launch {
+            _isCreatingKey.value = true
+            val app = getApplication<Application>() as App
+            val cachedNames = app.db.keyDao().getForServer(serverId).map { it.name }
+            val plan = planBulkCreate(names, cachedNames)
+            var created = 0
+            val failed = mutableListOf<String>()
+            for (name in plan.toCreate) {
+                val newId = repo.createKey(
+                    serverId = serverId,
+                    gb = preset.gb,
+                    expiresAtEpochMs = ExpiryInput.presetExpiryEpochMs(preset.months),
+                    isCredit = isCredit,
+                    priceKs = preset.priceKs,
+                    customName = name,
+                    termMonths = preset.months,
+                    dontCount = dontCount,
+                    isTelegram = isTelegram,
+                    isViber = isViber,
+                )
+                if (newId != null) created++ else failed += name
+            }
+            // ONE refresh at the end — reconciles the cache with the
+            // server truth after all creates (the per-key creates
+            // already inserted into the cache; this is the only reload).
+            repo.refreshServer(serverId)
+            _isCreatingKey.value = false
+            onDone?.invoke(BulkCreateResult(created, plan.skipped, failed))
+        }
+    }
 
     fun renameKey(serverId: String, keyId: String, name: String) {
         viewModelScope.launch {
@@ -721,6 +1047,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     ),
                 )
             }
+            // v1.0.16 (Phase 3, item 4): a renewal / paid sale changes
+            // today's widget totals.
+            notifyWidgetChanged()
         }
     }
 
@@ -753,6 +1082,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // v1.0.9: the drawer totals line + unpaid-credit section read
             // all sales, so they refresh too when a credit is paid.
             loadAllSales()
+            // v1.0.16 (Phase 3, item 4): a paid sale changes today's
+            // widget totals.
+            notifyWidgetChanged()
         }
     }
 
@@ -782,6 +1114,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
             else _toast.emit(ToastMsg(R.string.error_delete))
+            // v1.0.16 (Phase 3, item 4): deleting a key undoes its sale
+            // rows, so today's widget totals change.
+            notifyWidgetChanged()
         }
     }
 

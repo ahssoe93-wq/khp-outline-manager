@@ -105,6 +105,36 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
 }
 
 /**
+ * v1.0.16 (Phase 3, item 2): version 5 -> 6. Additive only.
+ *
+ * - new table `usage_samples`: one row per key per refresh
+ *   (serverId, keyId, timestampMs, trafficBytes) — the raw history
+ *   the GB-out prediction computes its daily rate from. DERIVED data:
+ *   it is deliberately NOT in the backup format (it rebuilds from
+ *   refreshes) and samples older than 14 days are pruned on write.
+ *
+ * The CREATE TABLE text must match Room's expected schema for
+ * [UsageSampleEntity] exactly (see MigrationTest — same tripwire as
+ * the `sales` table in MIGRATION_2_3).
+ */
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `usage_samples` (" +
+                "`serverId` TEXT NOT NULL, " +
+                "`keyId` TEXT NOT NULL, " +
+                "`timestampMs` INTEGER NOT NULL, " +
+                "`trafficBytes` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`serverId`, `keyId`, `timestampMs`))",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_usage_samples_serverId_keyId_timestampMs` " +
+                "ON `usage_samples` (`serverId`, `keyId`, `timestampMs`)",
+        )
+    }
+}
+
+/**
  * A server the user manages. The Management API URL itself is the admin
  * credential, so it is NOT stored here — it lives in EncryptedSharedPreferences
  * (see SecureStore), keyed by this row's [id]. Only non-secret metadata is here.
@@ -204,6 +234,45 @@ data class SaleRecord(
     val paidAtEpochMs: Long? = null,
     val dontCount: Boolean = false,
 )
+
+/**
+ * v1.0.16 (Phase 3, item 2): one usage sample — a key's traffic at
+ * one refresh. The GB-out prediction computes its daily rate from
+ * these. DERIVED data: never in backups, pruned past 14 days.
+ * One row per key per refresh; a repeated refresh in the same
+ * millisecond replaces the row (REPLACE insert).
+ */
+@Entity(
+    tableName = "usage_samples",
+    primaryKeys = ["serverId", "keyId", "timestampMs"],
+    indices = [Index(value = ["serverId", "keyId", "timestampMs"])],
+)
+data class UsageSampleEntity(
+    val serverId: String,
+    val keyId: String,
+    val timestampMs: Long,
+    val trafficBytes: Long,
+)
+
+@Dao
+interface UsageSampleDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(samples: List<UsageSampleEntity>)
+
+    /** All recent samples (one query for the whole prediction pass). */
+    @Query("SELECT * FROM usage_samples WHERE timestampMs >= :sinceMs ORDER BY timestampMs ASC")
+    suspend fun getSince(sinceMs: Long): List<UsageSampleEntity>
+
+    /** Prune samples older than the 14-day window (runs on every refresh). */
+    @Query("DELETE FROM usage_samples WHERE timestampMs < :cutoffMs")
+    suspend fun deleteOlderThan(cutoffMs: Long)
+
+    @Query("DELETE FROM usage_samples WHERE serverId = :serverId AND keyId = :keyId")
+    suspend fun deleteForKey(serverId: String, keyId: String)
+
+    @Query("DELETE FROM usage_samples WHERE serverId = :serverId")
+    suspend fun deleteForServer(serverId: String)
+}
 
 @Dao
 interface ServerDao {
@@ -312,12 +381,13 @@ interface SaleDao {
 }
 
 @Database(
-    entities = [ServerEntity::class, KeyEntity::class, SaleRecord::class],
-    version = 5,
+    entities = [ServerEntity::class, KeyEntity::class, SaleRecord::class, UsageSampleEntity::class],
+    version = 6,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun serverDao(): ServerDao
     abstract fun keyDao(): KeyDao
     abstract fun saleDao(): SaleDao
+    abstract fun usageSampleDao(): UsageSampleDao
 }

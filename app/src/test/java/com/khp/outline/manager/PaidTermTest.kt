@@ -4,6 +4,8 @@ import androidx.room.InvalidationTracker
 import androidx.room.RoomOpenDelegateMarker
 import com.khp.outline.manager.api.OutlineApi
 import com.khp.outline.manager.data.AppDatabase
+import com.khp.outline.manager.data.UsageSampleDao
+import com.khp.outline.manager.data.UsageSampleEntity
 import com.khp.outline.manager.data.KeyDao
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleDao
@@ -101,6 +103,13 @@ class PaidTermTest {
         override fun serverDao(): ServerDao = servers
         override fun keyDao(): KeyDao = keys
         override fun saleDao(): SaleDao = sales
+        override fun usageSampleDao(): UsageSampleDao = object : UsageSampleDao {
+            override suspend fun insertAll(samples: List<UsageSampleEntity>) {}
+            override suspend fun getSince(sinceMs: Long): List<UsageSampleEntity> = emptyList()
+            override suspend fun deleteOlderThan(cutoffMs: Long) {}
+            override suspend fun deleteForKey(serverId: String, keyId: String) {}
+            override suspend fun deleteForServer(serverId: String) {}
+        }
         override fun createOpenDelegate(): RoomOpenDelegateMarker =
             throw UnsupportedOperationException("fake db has no sqlite delegate")
         override fun createInvalidationTracker(): InvalidationTracker =

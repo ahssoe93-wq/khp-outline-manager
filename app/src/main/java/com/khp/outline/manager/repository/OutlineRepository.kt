@@ -347,6 +347,19 @@ class OutlineRepository(
     }
 
     /**
+     * v1.0.16 (Phase 3, item 3): ONE cheap probe for the server-health
+     * worker — GET /server only, no keys, no transfer, no cache writes.
+     * True = the server answered. False covers every failure (no URL,
+     * unreachable, wrong secret, bad cert) — the worker counts
+     * consecutive failures, never one probe alone.
+     */
+    suspend fun probeServer(serverId: String): Boolean = withContext(Dispatchers.IO) {
+        val entity = db.serverDao().getById(serverId) ?: return@withContext false
+        val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext false
+        runCatching { api.getServer(apiUrl, trustModeFor(entity)) }.isSuccess
+    }
+
+    /**
      * Create a key with options (v1.0.3). Preset/custom create: optional GB
      * limit, app-side expiry, credit flag and price. Returns the new key id,
      * or null on failure. A failed data-limit step does not fail the create —
@@ -382,36 +395,81 @@ class OutlineRepository(
             ?: AutoName.nextKeyName(cached.map { it.name }, cached.map { it.keyId })
         try {
             val created = api.createKey(apiUrl, trustModeFor(entity), name)
-            if (gb != null) {
-                runCatching {
-                    api.setDataLimit(apiUrl, trustModeFor(entity), created.id, UsageFormat.gbToBytes(gb))
-                }
-            }
-            refreshServer(serverId)
+            // v1.0.16 (refresh audit): NO full-server refresh after a
+            // create — the created key comes back from the API, so it
+            // goes straight into the cache (traffic 0, the limit just
+            // set, all app-side meta in one upsert). The old
+            // refreshServer() here re-downloaded the server name, every
+            // key and every transfer figure on EVERY single create.
+            // Only when the limit-set fails do we fall back to a
+            // refresh, so the cached limit stays the server's truth
+            // instead of a guess (a failed limit never fails the
+            // create itself, as before).
             val now = System.currentTimeMillis()
-            val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == created.id }
-            if (key != null) {
-                db.keyDao().upsert(
-                    key.copy(
-                        expiresAtEpochMs = expiresAtEpochMs,
-                        isCredit = isCredit,
-                        priceKs = priceKs,
-                        paidAtEpochMs = null,
-                        createdAtEpochMs = now,
-                        dontCount = dontCount,
-                        isTelegram = isTelegram,
-                        isViber = isViber,
-                    ),
-                )
-                if (priceKs != null && !dontCount && !isCredit) {
-                    recordSaleForKey(
-                        serverId = serverId,
-                        keyId = created.id,
-                        termMonths = termMonths,
-                        priceKs = priceKs,
-                        saleTimeMs = now,
+            var limitBytes: Long? = created.dataLimitBytes
+            var limitKnown = true
+            if (gb != null) {
+                val setOk = runCatching {
+                    api.setDataLimit(apiUrl, trustModeFor(entity), created.id, UsageFormat.gbToBytes(gb))
+                }.isSuccess
+                if (setOk) limitBytes = UsageFormat.gbToBytes(gb)
+                else limitKnown = false
+            }
+            if (!limitKnown) {
+                refreshServer(serverId)
+                val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == created.id }
+                if (key != null) {
+                    db.keyDao().upsert(
+                        key.copy(
+                            expiresAtEpochMs = expiresAtEpochMs,
+                            isCredit = isCredit,
+                            priceKs = priceKs,
+                            paidAtEpochMs = null,
+                            createdAtEpochMs = now,
+                            dontCount = dontCount,
+                            isTelegram = isTelegram,
+                            isViber = isViber,
+                        ),
                     )
+                    if (priceKs != null && !dontCount && !isCredit) {
+                        recordSaleForKey(
+                            serverId = serverId,
+                            keyId = created.id,
+                            termMonths = termMonths,
+                            priceKs = priceKs,
+                            saleTimeMs = now,
+                        )
+                    }
                 }
+                return@withContext created.id
+            }
+            db.keyDao().upsert(
+                KeyEntity(
+                    serverId = serverId,
+                    keyId = created.id,
+                    name = created.name,
+                    accessUrl = created.accessUrl,
+                    trafficBytes = 0L,
+                    dataLimitBytes = limitBytes,
+                    expiresAtEpochMs = expiresAtEpochMs,
+                    isCredit = isCredit,
+                    priceKs = priceKs,
+                    paidAtEpochMs = null,
+                    updatedAt = now,
+                    createdAtEpochMs = now,
+                    dontCount = dontCount,
+                    isTelegram = isTelegram,
+                    isViber = isViber,
+                ),
+            )
+            if (priceKs != null && !dontCount && !isCredit) {
+                recordSaleForKey(
+                    serverId = serverId,
+                    keyId = created.id,
+                    termMonths = termMonths,
+                    priceKs = priceKs,
+                    saleTimeMs = now,
+                )
             }
             created.id
         } catch (e: Exception) {

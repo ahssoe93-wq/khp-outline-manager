@@ -139,6 +139,15 @@ object SsLink {
     }
 
     /**
+     * v1.0.16 (item 9): the key-list display name under the Exp toggle.
+     * ON (default) shows the `_Exp_D_M_YYYY` suffix, OFF the plain name.
+     * The share-link tag ([taggedShareUrl]) always keeps the suffix —
+     * only the LIST name toggles, never a copied link.
+     */
+    fun displayName(name: String, expiresAtEpochMs: Long?, showExpSuffix: Boolean): String =
+        if (showExpSuffix) displayName(name, expiresAtEpochMs) else name
+
+    /**
      * Does a pasted link / search query identify the same key as [accessUrl]?
      * Matches on exact (normalised) link equality, or on method + password + port.
      * The password is compared in memory only and never stored.

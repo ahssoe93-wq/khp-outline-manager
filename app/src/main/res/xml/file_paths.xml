@@ -3,4 +3,6 @@
     <cache-path name="qr" path="qr/" />
     <!-- v1.0.8: downloaded update APKs (cacheDir/update/). -->
     <cache-path name="update" path="update/" />
+    <!-- v1.0.16 Phase 2 (item 1): exported sales CSVs (cacheDir/sales/). -->
+    <cache-path name="sales" path="sales/" />
 </paths>
