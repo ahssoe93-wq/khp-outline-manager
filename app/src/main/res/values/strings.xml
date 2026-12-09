@@ -253,4 +253,16 @@
     <string name="update_later">Later</string>
     <string name="update_download_failed">Download failed. Please try again.</string>
     <string name="update_check_failed">Could not check for updates. Please try again.</string>
+    <!-- v1.0.9 -->
+    <string name="enter_gb">Enter GB</string>
+    <string name="credit_one_line">Credit - customer pays later</string>
+    <string name="copy_key">Copy Key</string>
+    <string name="qr_code_label">QR Code</string>
+    <string name="edit_key_label">Edit Key</string>
+    <string name="change_server_label">Change Server</string>
+    <string name="credits_unpaid_yet">Credits - Unpaid Yet</string>
+    <string name="unknown_date">Unknown date</string>
+    <string name="no_sales_today">No sales yet today</string>
+    <string name="no_credit_waiting">No credit waiting</string>
+    <string name="today_sales_totals">Today: %1$s • %2$s</string>
 </resources>

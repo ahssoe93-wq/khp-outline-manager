@@ -4,6 +4,7 @@ import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.repository.KeyRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** v1.0.6 term derivation + sales grouping (pure functions in MainViewModel). */
@@ -73,5 +74,19 @@ class SalesDetailTest {
         val groups = groupSalesByTerm(rows, presets)
         assertEquals(listOf(1, null), groups.map { it.months })
         assertNull(groups[1].totalMonths)
+    }
+
+    // ------------------------------------------------------------ v1.0.9 ---
+
+    @Test
+    fun gbRequiredForAddKey() {
+        val preset = presets[0]
+        assertTrue(hasGbForCreate(preset, ""))
+        assertTrue(hasGbForCreate(null, "400"))
+        assertTrue(hasGbForCreate(null, " 400 "))
+        assertEquals(false, hasGbForCreate(null, ""))
+        assertEquals(false, hasGbForCreate(null, "   "))
+        assertEquals(false, hasGbForCreate(null, "0"))
+        assertEquals(false, hasGbForCreate(null, "abc"))
     }
 }

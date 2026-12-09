@@ -118,6 +118,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
@@ -131,10 +132,17 @@ import com.khp.outline.manager.domain.AutoName
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.MoveKey
-import com.khp.outline.manager.domain.MultiCreate
 import com.khp.outline.manager.domain.PinLock
-import com.khp.outline.manager.domain.ServerCreateResult
+import com.khp.outline.manager.domain.SaleRow
+import com.khp.outline.manager.domain.SalesTotals
 import com.khp.outline.manager.domain.SsLink
+import com.khp.outline.manager.domain.UnpaidCreditKey
+import com.khp.outline.manager.domain.creditSaleRows
+import com.khp.outline.manager.domain.dayDetailHeaderText
+import com.khp.outline.manager.domain.groupUnpaidCredit
+import com.khp.outline.manager.domain.plainKeyName
+import com.khp.outline.manager.domain.summarizeCredit
+import com.khp.outline.manager.domain.totalsHeaderText
 import com.khp.outline.manager.domain.UsageAlertReason
 import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.domain.closedDays
@@ -147,7 +155,6 @@ import com.khp.outline.manager.domain.lastValidDayMs
 import com.khp.outline.manager.domain.saleRows
 import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.domain.salesForMonth
-import com.khp.outline.manager.domain.summarizeMultiCreate
 import com.khp.outline.manager.domain.summarizeSales
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.ui.KhpColors
@@ -279,6 +286,20 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     val servers by vm.servers.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
     val presets by vm.presets.collectAsState()
+    val allSales by vm.allSales.collectAsState()
+    // v1.0.9: the drawer totals line + unpaid-credit section read all sales.
+    LaunchedEffect(Unit) { vm.loadAllSales() }
+    val todayTotals = remember(allSales) {
+        summarizeSales(salesForDay(allSales, dayStartMs(System.currentTimeMillis())))
+    }
+    val unpaidCredits = remember(allKeys) {
+        allKeys.filter { it.isCredit && it.paidAtEpochMs == null }.map {
+            UnpaidCreditKey(
+                it.serverId, it.keyId, it.name, it.createdAtEpochMs,
+                it.dataLimitBytes, it.expiresAtEpochMs, it.priceKs,
+            )
+        }
+    }
     var showSettings by remember { mutableStateOf(false) }
     // v1.0.7: Daily Sales + Expiring soon are top-level screens from the drawer.
     var showDailySales by remember { mutableStateOf(false) }
@@ -393,6 +414,10 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onDailySales = { closeDrawer(); showDailySales = true },
                 onExpiringSoon = { closeDrawer(); showExpiringSoon = true },
                 onAbout = { closeDrawer(); dialog = Dialog.About },
+                onSettings = { closeDrawer(); showSettings = true },
+                todayTotals = todayTotals,
+                unpaidCredits = unpaidCredits,
+                onMarkPaid = { serverId, keyId -> vm.markKeyPaid(serverId, keyId) },
                 onServerMenu = { dialog = Dialog.ServerMenu(it) },
             )
         },
@@ -427,7 +452,6 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 vm = vm,
                 onOpenDrawer = openDrawer,
                 onOpenServer = { vm.selectServer(it) },
-                onOpenSettings = { showSettings = true },
                 onAddServer = { dialog = Dialog.AddServer },
                 onCopyKey = onCopyKey,
                 onEditKey = onEditKey,
@@ -605,6 +629,10 @@ private fun DrawerContent(
     onDailySales: () -> Unit,
     onExpiringSoon: () -> Unit,
     onAbout: () -> Unit,
+    onSettings: () -> Unit,
+    todayTotals: SalesTotals,
+    unpaidCredits: List<UnpaidCreditKey>,
+    onMarkPaid: (String, String) -> Unit,
     onServerMenu: (String) -> Unit,
 ) {
     // v1.0.7: pinned servers stay at the TOP of the drawer list.
@@ -614,6 +642,8 @@ private fun DrawerContent(
                 .thenBy { it.displayName.lowercase() },
         )
     }
+    // v1.0.9: unpaid credit keys grouped by issue day (Unknown date last).
+    val creditGroups = remember(unpaidCredits) { groupUnpaidCredit(unpaidCredits) }
     ModalDrawerSheet(drawerContainerColor = KhpColors.Background) {
         Text(
             text = stringResource(R.string.app_name),
@@ -691,13 +721,81 @@ private fun DrawerContent(
             Spacer(Modifier.width(12.dp))
             Text(text = stringResource(R.string.all_servers), fontSize = 16.sp)
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onDailySales).padding(horizontal = 28.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onDailySales)
+                .padding(horizontal = 28.dp, vertical = 10.dp),
         ) {
-            Icon(Icons.Filled.DateRange, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
-            Spacer(Modifier.width(12.dp))
-            Text(text = stringResource(R.string.daily_sales), fontSize = 16.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.DateRange, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
+                Spacer(Modifier.width(12.dp))
+                Text(text = stringResource(R.string.daily_sales), fontSize = 16.sp)
+            }
+            // v1.0.9: today's totals under the item, comma format, only when
+            // today has sales — "Today: 1 key • 10,000 ks".
+            if (todayTotals.keys > 0) {
+                Text(
+                    text = stringResource(
+                        R.string.today_sales_totals,
+                        todayTotals.keysText(), todayTotals.amountText(),
+                    ),
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                    modifier = Modifier.padding(start = 36.dp, top = 2.dp),
+                )
+            }
+        }
+        // v1.0.9: CREDITS - UNPAID YET — unpaid credit keys grouped by issue
+        // day (Unknown date last), each row with a Paid button. Tapping Paid
+        // records the sale on the payment day and the row leaves the list.
+        if (creditGroups.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 6.dp)
+                    .verticalScroll(rememberScrollState())
+                    .weight(1f, fill = false),
+            ) {
+                Text(
+                    text = stringResource(R.string.credits_unpaid_yet),
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
+                )
+                Spacer(Modifier.height(6.dp))
+                creditGroups.forEach { group ->
+                    Text(
+                        text = group.dayStartMs?.let { formatDayLabel(it) }
+                            ?: stringResource(R.string.unknown_date),
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        color = KhpColors.OnSurfaceMuted,
+                    )
+                    group.keys.forEach { key ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = plainKeyName(key.name),
+                                fontSize = 14.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, softWrap = false,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (key.priceKs != null) "${key.priceKs} ks" else "",
+                                fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onMarkPaid(key.serverId, key.keyId) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = KhpColors.Lime, contentColor = Color.Black,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onExpiringSoon).padding(horizontal = 28.dp, vertical = 14.dp),
@@ -706,6 +804,14 @@ private fun DrawerContent(
             Icon(Icons.Filled.AccessTime, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
             Spacer(Modifier.width(12.dp))
             Text(text = stringResource(R.string.expiring_soon), fontSize = 16.sp)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onSettings).padding(horizontal = 28.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Settings, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
+            Spacer(Modifier.width(12.dp))
+            Text(text = stringResource(R.string.settings), fontSize = 16.sp)
         }
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onAbout).padding(horizontal = 28.dp, vertical = 14.dp),
@@ -727,7 +833,6 @@ private fun ServersScreen(
     vm: MainViewModel,
     onOpenDrawer: () -> Unit,
     onOpenServer: (String) -> Unit,
-    onOpenSettings: () -> Unit,
     onAddServer: () -> Unit,
     onCopyKey: (KeyRow) -> Unit,
     onEditKey: (KeyRow) -> Unit,
@@ -770,9 +875,6 @@ private fun ServersScreen(
                         IconButton(onClick = { vm.refreshAll() }) {
                             Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.refresh), tint = KhpColors.Lime)
                         }
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings))
                     }
                 },
             )
@@ -879,6 +981,10 @@ private fun ServerCard(server: ServerEntity, keyCount: Int, totalTraffic: Long, 
 private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val allSales by vm.allSales.collectAsState()
+    val allKeys by vm.allKeys.collectAsState()
+    val keyCreatedAtByKey = remember(allKeys) {
+        allKeys.associate { it.serverId + "/" + it.keyId to it.createdAtEpochMs }
+    }
     var detailDay by remember { mutableStateOf<Long?>(null) }
 
     LaunchedEffect(Unit) { vm.loadAllSales() }
@@ -1034,6 +1140,7 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
         DayDetailDialog(
             dayStartMs = day,
             sales = salesForDay(allSales, day),
+            keyCreatedAt = { sale -> keyCreatedAtByKey[sale.serverId + "/" + sale.keyId] },
             onDismiss = { detailDay = null },
         )
     }
@@ -1189,6 +1296,27 @@ private fun KeysScreen(
     // sales; the Credit box stays the unpaid-credit filter.
     val todayTotals = remember(todaySales) { summarizeSales(todaySales) }
     val pendingKeys = keys.filter { it.isCredit && it.paidAtEpochMs == null && it.priceKs != null }
+    // v1.0.9: a key's creation time (for credit rows + the Paid marker)
+    // comes from the cached entities — KeyRow itself carries none.
+    val keyCreatedAtByKey = remember(allKeys) {
+        allKeys.associate { it.serverId + "/" + it.keyId to it.createdAtEpochMs }
+    }
+    val pendingCreditKeys = remember(pendingKeys, allKeys) {
+        pendingKeys.mapNotNull { row ->
+            val entity = allKeys.firstOrNull { it.serverId == row.serverId && it.keyId == row.keyId }
+                ?: return@mapNotNull null
+            UnpaidCreditKey(
+                row.serverId, row.keyId, row.name, entity.createdAtEpochMs,
+                row.dataLimitBytes, row.expiresAtEpochMs, row.priceKs,
+            )
+        }
+    }
+    val creditRows = remember(pendingCreditKeys, presets) {
+        creditSaleRows(pendingCreditKeys, presets)
+    }
+    val creditTotals = remember(pendingCreditKeys, presets) {
+        summarizeCredit(pendingCreditKeys, presets)
+    }
 
     Scaffold(
         topBar = {
@@ -1404,13 +1532,16 @@ private fun KeysScreen(
     if (showSalesDialog) {
         SalesDetailDialog(
             sales = todaySales,
+            keyCreatedAt = { sale -> keyCreatedAtByKey[sale.serverId + "/" + sale.keyId] },
             onDismiss = { showSalesDialog = false },
         )
     }
-    if (showCreditDialog && pendingKeys.isNotEmpty()) {
+    // v1.0.9: the Credit dialog opens even when empty, to show
+    // "No credit waiting" instead of nothing happening.
+    if (showCreditDialog) {
         CreditDetailDialog(
-            rows = pendingKeys,
-            presets = presets,
+            rows = creditRows,
+            totals = creditTotals,
             onMarkPaid = { row -> vm.markKeyPaid(row.serverId, row.keyId) },
             onDismiss = { showCreditDialog = false },
         )
@@ -1504,65 +1635,125 @@ private fun SortBox(
 }
 
 /**
- * v1.0.7: tap Sales -> per-key rows in CREATION order, numbered from 1
- * (first-issued = 1): '1. KoHein  07:00 PM  1M = 7000 ks'. The header
- * totals line ('Sales  5 keys  7 M + 95D  43000 ks', amount in lime)
- * replaces the old bottom Total row. Term column is right-aligned and the
- * amount digits are right-aligned with 'ks' fixed, so the M/D letters and
- * the 'ks' line up top-to-bottom. Custom-day keys show '95 D' — NEVER
- * the word 'Custom'. A no-expiry paid key shows no term, just price.
+ * v1.0.9: the aligned dialog header (approved sample
+ * v109-dialogs-sample.png) — ONE line, UNIFORM size for every part,
+ * "•" separators: kind bold white, keys grey, term white, amount lime
+ * bold. The header text comes from [totalsHeaderText] /
+ * [dayDetailHeaderText]; a long header shrinks a touch so it stays on
+ * one line instead of wrapping.
  */
 @Composable
-private fun SalesDetailDialog(sales: List<SaleRecord>, onDismiss: () -> Unit) {
-    val rows = remember(sales) { saleRows(sales) }
-    val totals = remember(sales) { summarizeSales(sales) }
-    val term = totals.termText()
-    val header = buildAnnotatedString {
-        append("Sales ${totals.keysText()}")
-        if (term.isNotEmpty()) append(" $term")
-        append(" ")
-        withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
-            append("${totals.totalKs} ks")
+private fun TotalsHeaderRow(headerText: String) {
+    val size = if (headerText.length > 32) 14.sp else 16.sp
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val parts = headerText.split(" • ")
+        parts.forEachIndexed { index, part ->
+            if (index > 0) {
+                Text(" • ", fontSize = size, color = KhpColors.OnSurfaceMuted, maxLines = 1, softWrap = false)
+            }
+            val (color, bold) = when {
+                index == 0 -> KhpColors.OnBackground to true
+                index == parts.lastIndex -> KhpColors.Lime to true
+                index == 1 -> KhpColors.OnSurfaceMuted to false
+                else -> KhpColors.OnBackground to false
+            }
+            Text(
+                text = part, fontSize = size, color = color,
+                fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1, softWrap = false,
+            )
         }
     }
+}
+
+/**
+ * v1.0.9: ONE aligned sales row (sample layout) — 12sp, FIXED columns:
+ * name left (ellipsis), created time on ONE line, term right-aligned,
+ * "=" fixed, amount digits right-aligned, "ks" fixed. An optional
+ * [trailing] slot (the Credit Paid button) sits at the right end. A
+ * Paid marker note ([SaleRow.paidNote]) prints as a second line.
+ */
+@Composable
+private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = null) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "${row.number}. ${row.name}",
+                fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = row.createdTimeText, fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
+                maxLines = 1, softWrap = false, textAlign = TextAlign.End,
+                modifier = Modifier.width(64.dp),
+            )
+            Text(
+                text = row.termText, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, softWrap = false, textAlign = TextAlign.End,
+                modifier = Modifier.width(44.dp),
+            )
+            Text(
+                text = "=", fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
+                textAlign = TextAlign.Center, modifier = Modifier.width(14.dp),
+            )
+            Text(
+                text = if (row.priceKs != null) "${row.priceKs}" else "",
+                fontSize = 12.sp, maxLines = 1, softWrap = false, textAlign = TextAlign.End,
+                modifier = Modifier.width(52.dp),
+            )
+            Text(
+                text = if (row.priceKs != null) "ks" else "",
+                fontSize = 12.sp, modifier = Modifier.width(20.dp),
+            )
+            trailing?.invoke()
+        }
+        row.paidNote?.let { note ->
+            Text(
+                text = note, fontSize = 11.sp, color = KhpColors.Amber,
+                modifier = Modifier.padding(start = 2.dp, top = 2.dp),
+            )
+        }
+    }
+}
+
+/**
+ * v1.0.9: tap Sales -> per-key rows in CREATION order, numbered from 1,
+ * in the approved sample layout: nearly full-width dialog (8px margins),
+ * 12sp rows, fixed columns, plain names (no `_Exp_` suffix), one-line
+ * header with "•" separators. A next-day Paid credit sale carries its
+ * "Dec 9 --> Dec 11 ( Paid )" note as a second line. Empty: centered
+ * "No sales yet today".
+ */
+@Composable
+private fun SalesDetailDialog(
+    sales: List<SaleRecord>,
+    keyCreatedAt: (SaleRecord) -> Long? = { null },
+    onDismiss: () -> Unit,
+) {
+    val rows = remember(sales, keyCreatedAt) { saleRows(sales, keyCreatedAt) }
+    val totals = remember(sales) { summarizeSales(sales) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(text = header, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { TotalsHeaderRow(totalsHeaderText("Sales", totals)) },
         text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                rows.forEach { row ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "${row.number}. ${row.name}",
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = row.createdTimeText,
-                            fontSize = 14.sp,
-                            color = KhpColors.OnSurfaceMuted,
-                            modifier = Modifier.width(64.dp),
-                            textAlign = TextAlign.End,
-                        )
-                        Text(
-                            text = row.termText,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.width(52.dp),
-                            textAlign = TextAlign.End,
-                        )
-                        Text(
-                            text = if (row.priceKs != null) "= ${row.priceKs} ks" else "",
-                            fontSize = 14.sp,
-                            modifier = Modifier.width(92.dp),
-                            textAlign = TextAlign.End,
-                        )
-                    }
+            if (rows.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(R.string.no_sales_today),
+                        fontSize = 14.sp, color = KhpColors.OnSurfaceMuted,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rows.forEach { row -> SaleRowAligned(row = row) }
                 }
             }
         },
@@ -1573,23 +1764,20 @@ private fun SalesDetailDialog(sales: List<SaleRecord>, onDismiss: () -> Unit) {
 }
 
 /**
- * v1.0.7: one day's detail in the Daily Sales screen — per-server
- * sections, each in the Sales-dialog format (per-key rows, numbered
- * from 1 within the server).
+ * v1.0.9: one day's detail — the same aligned treatment as the Sales
+ * dialog: nearly full-width, one-line header ("Dec 9 • 2 keys • 4 M •
+ * 14000 ks" — the year is dropped when the full header would wrap),
+ * per-server sub-headers that fit inside the dialog, fixed-column rows
+ * with plain names and the time on one line.
  */
 @Composable
-private fun DayDetailDialog(dayStartMs: Long, sales: List<SaleRecord>, onDismiss: () -> Unit) {
+private fun DayDetailDialog(
+    dayStartMs: Long,
+    sales: List<SaleRecord>,
+    keyCreatedAt: (SaleRecord) -> Long? = { null },
+    onDismiss: () -> Unit,
+) {
     val totals = remember(sales) { summarizeSales(sales) }
-    val term = totals.termText()
-    val header = buildAnnotatedString {
-        append(formatDayLabel(dayStartMs))
-        append("  •  ${totals.keysText()}")
-        if (term.isNotEmpty()) append(" $term")
-        append(" ")
-        withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
-            append("${totals.totalKs} ks")
-        }
-    }
     val byServer = remember(sales) {
         sales.groupBy { it.serverId }
             .map { (_, list) -> list.first().serverName to list }
@@ -1597,7 +1785,9 @@ private fun DayDetailDialog(dayStartMs: Long, sales: List<SaleRecord>, onDismiss
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(text = header, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { TotalsHeaderRow(dayDetailHeaderText(dayStartMs, totals)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1605,45 +1795,13 @@ private fun DayDetailDialog(dayStartMs: Long, sales: List<SaleRecord>, onDismiss
             ) {
                 byServer.forEach { (serverName, serverSales) ->
                     val serverTotals = summarizeSales(serverSales)
-                    val serverTerm = serverTotals.termText()
                     Text(
-                        text = serverName + " — " + serverTotals.keysText() +
-                            (if (serverTerm.isNotEmpty()) " $serverTerm" else "") +
-                            " ${serverTotals.totalKs} ks",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = KhpColors.Lime,
+                        text = totalsHeaderText(serverName, serverTotals),
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
                     )
-                    saleRows(serverSales).forEach { row ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "${row.number}. ${row.name}",
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = row.createdTimeText,
-                                fontSize = 14.sp,
-                                color = KhpColors.OnSurfaceMuted,
-                                modifier = Modifier.width(64.dp),
-                                textAlign = TextAlign.End,
-                            )
-                            Text(
-                                text = row.termText,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.width(52.dp),
-                                textAlign = TextAlign.End,
-                            )
-                            Text(
-                                text = if (row.priceKs != null) "= ${row.priceKs} ks" else "",
-                                fontSize = 14.sp,
-                                modifier = Modifier.width(92.dp),
-                                textAlign = TextAlign.End,
-                            )
-                        }
+                    saleRows(serverSales, keyCreatedAt).forEach { row ->
+                        SaleRowAligned(row = row)
                     }
                 }
             }
@@ -1654,41 +1812,49 @@ private fun DayDetailDialog(dayStartMs: Long, sales: List<SaleRecord>, onDismiss
     )
 }
 
-/** v1.0.6: tap Credit -> one row per person with a Paid button; tapping Paid
- *  marks the key paid and the row leaves the list. */
+/** v1.0.9: tap Credit -> the SAME rows as Sales (name, created time,
+ *  term WITHOUT parentheses, price) plus a Paid button; the header
+ *  carries the same totals line as Sales. Empty: "No credit waiting". */
 @Composable
 private fun CreditDetailDialog(
-    rows: List<KeyRow>,
-    presets: List<KeyPreset>,
-    onMarkPaid: (KeyRow) -> Unit,
+    rows: List<SaleRow>,
+    totals: SalesTotals,
+    onMarkPaid: (SaleRow) -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.credit_badge), fontWeight = FontWeight.Bold) },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { TotalsHeaderRow(totalsHeaderText("Credit", totals)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                rows.forEachIndexed { index, row ->
-                    val months = termMonthsFor(row, presets)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = if (months != null) {
-                                "${index + 1}. ${row.displayName} ( ${months}M ) = ${row.priceKs ?: 0L} ks"
-                            } else {
-                                "${index + 1}. ${row.displayName} = ${row.priceKs ?: 0L} ks"
-                            },
-                            fontSize = 14.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            onClick = { onMarkPaid(row) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = KhpColors.Lime,
-                                contentColor = Color.Black,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        ) {
-                            Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            if (rows.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(R.string.no_credit_waiting),
+                        fontSize = 14.sp, color = KhpColors.OnSurfaceMuted,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rows.forEach { row ->
+                        SaleRowAligned(row = row) {
+                            Button(
+                                onClick = { onMarkPaid(row) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = KhpColors.Lime, contentColor = Color.Black,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(start = 6.dp).height(28.dp),
+                            ) {
+                                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -1905,10 +2071,10 @@ private fun KeyMenuDialog(
                     overflow = TextOverflow.Ellipsis,
                 )
                 HorizontalDivider(color = KhpColors.SurfaceHigh, modifier = Modifier.padding(vertical = 12.dp))
-                MenuRow(text = stringResource(R.string.copy), textColor = KhpColors.Lime, onClick = onCopy)
-                MenuRow(text = "QR", textColor = KhpColors.OnBackground, onClick = onQr)
-                MenuRow(text = stringResource(R.string.edit), textColor = KhpColors.OnBackground, onClick = onEdit)
-                MenuRow(text = stringResource(R.string.change_server), textColor = KhpColors.Lime, onClick = onChangeServer)
+                MenuRow(text = stringResource(R.string.copy_key), textColor = KhpColors.OnBackground, onClick = onCopy)
+                MenuRow(text = stringResource(R.string.qr_code_label), textColor = KhpColors.OnBackground, onClick = onQr)
+                MenuRow(text = stringResource(R.string.edit_key_label), textColor = KhpColors.OnBackground, onClick = onEdit)
+                MenuRow(text = stringResource(R.string.change_server_label), textColor = KhpColors.OnBackground, onClick = onChangeServer)
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDelete)
             }
         }
@@ -2192,7 +2358,6 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val context = LocalContext.current
     val presets by vm.presets.collectAsState()
-    val servers by vm.servers.collectAsState()
     var name by remember { mutableStateOf("") }
     var selectedPreset by remember { mutableStateOf<KeyPreset?>(null) }
     var isCredit by remember { mutableStateOf(false) }
@@ -2205,112 +2370,16 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
     var gbFocused by remember { mutableStateOf(false) }
     var priceFocused by remember { mutableStateOf(false) }
     var errorRes by remember { mutableStateOf<Int?>(null) }
-    // v1.0.8: multi-server create — the Servers section shows only when
-    // the app has more than one server; with a single server the dialog
-    // behaves exactly as before (no section, no suffix, same path).
-    val multiServer = servers.size > 1
-    var tickedIds by remember { mutableStateOf<Set<String>?>(null) }
-    val ticked: Set<String> = tickedIds ?: servers.map { it.id }.toSet()
-    var multiStatus by remember { mutableStateOf<List<ServerCreateResult>?>(null) }
-    var createdRows by remember { mutableStateOf<List<KeyRow>>(emptyList()) }
-    val multiScope = rememberCoroutineScope()
 
     val customActive = customGb.isNotBlank() || customDateMs != null ||
         customPrice.isNotBlank() || gbFocused || priceFocused
     val presetsDisabled = customActive
     val customDisabled = selectedPreset != null
 
-    fun displayOf(server: ServerEntity): String =
-        server.displayName.ifBlank { server.serverName }
-
-    fun shortCodeOf(server: ServerEntity): String =
-        MoveKey.shortServerCode(displayOf(server)).ifEmpty { displayOf(server) }
-
-    fun copyCreatedLinks(rows: List<KeyRow>) {
-        if (rows.isEmpty()) return
-        copyText(
-            context,
-            rows.joinToString("\n") {
-                SsLink.taggedShareUrl(it.shareUrl, it.displayName, it.expiresAtEpochMs)
-            },
-        )
-        Toast.makeText(context, context.getString(R.string.copied_link), Toast.LENGTH_SHORT).show()
-    }
-
-    /**
-     * v1.0.8: one multi-server attempt finished. Servers that have the
-     * key now (created, or already there) contribute their link; when
-     * every server is done the links are copied and the dialog closes,
-     * otherwise the dialog stays open on the per-server status list so
-     * the user can retry just the failed servers.
-     */
-    fun handleMultiResult(results: List<ServerCreateResult>) {
-        multiScope.launch {
-            val summary = summarizeMultiCreate(results)
-            val newRows = results.mapNotNull { result ->
-                val keyId = when (result) {
-                    is ServerCreateResult.Created -> result.keyId
-                    is ServerCreateResult.AlreadyCreated -> result.keyId
-                    is ServerCreateResult.Failed -> null
-                } ?: return@mapNotNull null
-                vm.keyRowFor(result.serverId, keyId)
-            }
-            val allRows = (createdRows + newRows).distinctBy { it.serverId to it.keyId }
-            createdRows = allRows
-            if (summary.hasFailure) {
-                val retriedIds = results.map { it.serverId }.toSet()
-                multiStatus = (multiStatus ?: emptyList())
-                    .filter { it.serverId !in retriedIds } + results
-            } else {
-                copyCreatedLinks(allRows)
-                onDismiss()
-            }
-        }
-    }
-
-    /** v1.0.8: run the current form on the given servers (preset or custom path). */
-    fun createMulti(serverIds: List<String>) {
-        val onResult: (List<ServerCreateResult>) -> Unit = { results -> handleMultiResult(results) }
-        val baseName = name.trim()
-        if (selectedPreset != null) {
-            vm.createKeyOnServersWithPreset(
-                selectedPreset!!, serverIds, isCredit = isCredit, baseName = baseName,
-                dontCount = dontCount, isTelegram = isTelegram, isViber = isViber,
-                onResult = onResult,
-            )
-            return
-        }
-        val gb = customGb.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
-        if (customGb.isNotBlank() && gb == null) { errorRes = R.string.invalid_gb; return }
-        val price = customPrice.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
-        if (customPrice.isNotBlank() && price == null) { errorRes = R.string.invalid_price; return }
-        val expiresAt = customDateMs?.let { ExpiryInput.night12(it) }
-        vm.createKeyOnServers(
-            serverIds = serverIds, gb = gb, expiresAtEpochMs = expiresAt,
-            isCredit = isCredit, priceKs = price, baseName = baseName,
-            dontCount = dontCount, isTelegram = isTelegram, isViber = isViber,
-            onResult = onResult,
-        )
-    }
-
-    /** v1.0.8: retry ONLY the failed servers. Servers that already got the
-     *  key are never re-created — the repository answers AlreadyCreated
-     *  for them — so tapping Retry twice cannot duplicate a key. */
-    fun retryFailed() {
-        val failedIds = multiStatus
-            ?.filterIsInstance<ServerCreateResult.Failed>()
-            ?.map { it.serverId }.orEmpty()
-        if (failedIds.isEmpty()) return
-        createMulti(failedIds)
-    }
-
     fun create() {
         if (name.isBlank()) { errorRes = R.string.error_name_required; return }
-        if (multiServer) {
-            if (ticked.isEmpty()) { errorRes = R.string.error_no_server_ticked; return }
-            createMulti(servers.filter { it.id in ticked }.map { it.id })
-            return
-        }
+        // v1.0.9: GB is required — a preset (its GB counts) or a Custom GB.
+        if (!hasGbForCreate(selectedPreset, customGb)) { errorRes = R.string.enter_gb; return }
         val onCreated: (KeyRow?) -> Unit = { row ->
             if (row != null) {
                 copyText(
@@ -2350,31 +2419,6 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // v1.0.8: after a partial multi-server create the dialog
-                // stays open on this per-server status list.
-                if (multiStatus != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        multiStatus!!.forEach { result ->
-                            val serverName = servers.firstOrNull { it.id == result.serverId }
-                                ?.let { displayOf(it) } ?: result.serverId
-                            val (mark, textRes, failed) = when (result) {
-                                is ServerCreateResult.Created -> Triple("✓", R.string.multi_created, false)
-                                is ServerCreateResult.AlreadyCreated -> Triple("✓", R.string.multi_already_exists, false)
-                                is ServerCreateResult.Failed -> Triple("✗", R.string.multi_failed, true)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    serverName, fontSize = 14.sp, fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    "$mark ${stringResource(textRes)}", fontSize = 14.sp,
-                                    color = if (failed) KhpColors.Red else KhpColors.Lime,
-                                )
-                            }
-                        }
-                    }
-                }
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; errorRes = null },
                     modifier = Modifier.fillMaxWidth(),
@@ -2382,36 +2426,6 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     placeholder = { Text(stringResource(R.string.key_name)) },
                     singleLine = true,
                 )
-                // v1.0.8: Servers — one tick box per server, all ticked by
-                // default. Hidden entirely with a single server (the
-                // single-server path below stays exactly as before).
-                if (multiServer) {
-                    Text(stringResource(R.string.servers_title), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    servers.chunked(3).forEach { rowServers ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rowServers.forEach { server ->
-                                CheckBoxCard(
-                                    checked = server.id in ticked,
-                                    onCheckedChange = { checked ->
-                                        tickedIds = if (checked) ticked + server.id else ticked - server.id
-                                    },
-                                    label = shortCodeOf(server),
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            repeat(3 - rowServers.size) { Spacer(modifier = Modifier.weight(1f)) }
-                        }
-                    }
-                    val codes = servers.filter { it.id in ticked }
-                        .map { "-${MoveKey.shortServerCode(displayOf(it))}" }
-                        .filter { it.length > 1 }
-                    if (codes.isNotEmpty()) {
-                        Text(
-                            stringResource(R.string.multi_server_suffix_hint, codes.joinToString(" / ")),
-                            fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
-                        )
-                    }
-                }
                 Text(stringResource(R.string.preset), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 presets.forEach { preset ->
                     PresetRow(
@@ -2450,12 +2464,10 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     singleLine = true,
                     enabled = !customDisabled,
                 )
+                // v1.0.9: Credit on ONE line — "Credit - customer pays later".
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = isCredit, onCheckedChange = { isCredit = it })
-                    Column {
-                        Text(stringResource(R.string.credit), fontSize = 14.sp)
-                        Text(stringResource(R.string.credit_hint), fontSize = 12.sp, color = KhpColors.OnSurfaceMuted)
-                    }
+                    Text(stringResource(R.string.credit_one_line), fontSize = 14.sp)
                 }
                 CheckBoxCard(
                     checked = dontCount,
@@ -2477,54 +2489,19 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                         modifier = Modifier.weight(1f),
                     )
                 }
-                // v1.0.8: "Will create N keys" preview, live as servers
-                // are ticked/unticked and as the preset/custom choice
-                // changes — the sample's format (name • GB • Exp D/M/YYYY).
-                if (multiServer && multiStatus == null && name.isNotBlank() && ticked.isNotEmpty()) {
-                    val previewGb = selectedPreset?.gb ?: customGb.trim().toLongOrNull()
-                    val previewExpiry = selectedPreset?.let { ExpiryInput.presetExpiryEpochMs(it.months) }
-                        ?: customDateMs?.let { ExpiryInput.night12(it) }
-                    val tickedServers = servers.filter { it.id in ticked }
-                    Text(
-                        pluralStringResource(R.plurals.will_create_keys, tickedServers.size, tickedServers.size),
-                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                    )
-                    tickedServers.forEach { server ->
-                        Text(
-                            "•  " + MultiCreate.formatPreviewLine(
-                                MultiCreate.suffixedKeyName(name.trim(), displayOf(server)),
-                                previewGb, previewExpiry,
-                            ),
-                            fontSize = 14.sp, color = KhpColors.OnSurfaceMuted,
-                        )
-                    }
-                }
                 if (errorRes != null) {
                     Text(stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
                 }
             }
         },
         confirmButton = {
-            // v1.0.8: after a partial multi-server create the Create button
-            // becomes Retry — it re-runs ONLY the failed servers.
-            val hasFailed = multiStatus
-                ?.any { it is ServerCreateResult.Failed } == true
-            if (multiStatus != null && hasFailed) {
-                Button(
-                    onClick = { retryFailed() },
-                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-                ) { Text(stringResource(R.string.retry), fontWeight = FontWeight.Bold) }
-            } else if (multiStatus == null) {
-                Button(
-                    onClick = { create() },
-                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-                ) { Text(stringResource(R.string.create_and_copy), fontWeight = FontWeight.Bold) }
-            }
+            Button(
+                onClick = { create() },
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+            ) { Text(stringResource(R.string.create_and_copy), fontWeight = FontWeight.Bold) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(if (multiStatus != null) R.string.close else R.string.cancel))
-            }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
 }
@@ -2736,12 +2713,10 @@ private fun EditKeyDialog(
                     singleLine = true,
                     enabled = !renewalActive,
                 )
+                // v1.0.9: Credit on ONE line — "Credit - customer pays later".
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = isCredit, onCheckedChange = { isCredit = it })
-                    Column {
-                        Text(stringResource(R.string.credit), fontSize = 14.sp)
-                        Text(stringResource(R.string.credit_hint), fontSize = 12.sp, color = KhpColors.OnSurfaceMuted)
-                    }
+                    Text(stringResource(R.string.credit_one_line), fontSize = 14.sp)
                 }
                 CheckBoxCard(
                     checked = dontCountState,

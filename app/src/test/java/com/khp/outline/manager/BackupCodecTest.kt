@@ -2,6 +2,7 @@ package com.khp.outline.manager
 
 import com.khp.outline.manager.data.BackupCodec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -192,5 +193,125 @@ class BackupCodecTest {
         val parsed = BackupCodec.import(json)
         val v2 = parsed as BackupCodec.BackupFile.V2
         assertNull(v2.servers[0].keys[0].movedFromServer)
+    }
+
+    // ---------- v1.0.9: sales ledger + createdAt + flags ----------
+
+    @Test
+    fun v2RoundTripPreservesSalesCreatedAtAndFlags() {
+        val server = BackupCodec.FullBackupServer(
+            name = "SG-FREE",
+            apiUrl = "https://1.2.3.4:8443/S",
+            trustSelfSigned = true,
+            certSha256 = null,
+            shareDomain = null,
+            keys = listOf(
+                BackupCodec.FullBackupKey(
+                    name = "Alice",
+                    password = "pw-1",
+                    dataLimitBytes = 400_000_000_000L,
+                    expiresAtEpochMs = 1_800_000_000_000L,
+                    isCredit = false,
+                    priceKs = 4_000L,
+                    paidAtEpochMs = null,
+                    createdAtEpochMs = 1_767_000_000_000L,
+                    dontCount = true,
+                    isTelegram = true,
+                    isViber = false,
+                ),
+                BackupCodec.FullBackupKey(
+                    name = "Bob",
+                    password = "pw-2",
+                    dataLimitBytes = null,
+                    expiresAtEpochMs = null,
+                    isCredit = true,
+                    priceKs = 7_000L,
+                    paidAtEpochMs = 1_767_100_000_000L,
+                    createdAtEpochMs = null,
+                    dontCount = false,
+                    isTelegram = false,
+                    isViber = true,
+                ),
+            ),
+            sales = listOf(
+                BackupCodec.FullBackupSale(
+                    keyId = "1", keyName = "Alice",
+                    createdAtEpochMs = 1_767_000_000_000L,
+                    termMonths = 1, termDays = null, priceKs = 4_000L,
+                    isCredit = false, paidAtEpochMs = null, dontCount = true,
+                ),
+                BackupCodec.FullBackupSale(
+                    keyId = "2", keyName = "Bob",
+                    createdAtEpochMs = 1_767_100_000_000L,
+                    termMonths = 2, termDays = null, priceKs = 7_000L,
+                    isCredit = true, paidAtEpochMs = 1_767_100_000_000L, dontCount = false,
+                ),
+            ),
+        )
+        val parsed = BackupCodec.import(BackupCodec.exportFull(listOf(server)))
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertEquals(listOf(server), v2.servers)
+        // Spot-check the new fields, not just data-class equality:
+        val alice = v2.servers[0].keys[0]
+        assertEquals(1_767_000_000_000L, alice.createdAtEpochMs)
+        assertTrue(alice.dontCount)
+        assertTrue(alice.isTelegram)
+        assertFalse(alice.isViber)
+        assertTrue(v2.servers[0].keys[1].isViber)
+        assertNull(v2.servers[0].keys[1].createdAtEpochMs)
+        assertEquals(2, v2.servers[0].sales.size)
+        assertEquals(1, v2.servers[0].sales[0].termMonths)
+        assertEquals(4_000L, v2.servers[0].sales[0].priceKs)
+        assertTrue(v2.servers[0].sales[0].dontCount)
+        assertTrue(v2.servers[0].sales[1].isCredit)
+        assertEquals(1_767_100_000_000L, v2.servers[0].sales[1].paidAtEpochMs)
+    }
+
+    @Test
+    fun v2OldFormatWithoutSalesAndNewKeyFieldsImportsWithDefaults() {
+        // A v2 file written before v1.0.9: no "sales" array, no createdAt /
+        // dontCount / isTelegram / isViber on the keys. It must import
+        // fine, with the new fields at their defaults.
+        val json = """{"version":2,"servers":[{"name":"S","apiUrl":"https://1.2.3.4:8443/X","trustSelfSigned":true,"keys":[
+            {"name":"Alice","password":"pw-1","dataLimitBytes":400000000000,"expiresAtEpochMs":1800000000000,"isCredit":true,"priceKs":4000}
+        ]}]}"""
+        val parsed = BackupCodec.import(json)
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        val key = v2.servers[0].keys[0]
+        assertNull(key.createdAtEpochMs)
+        assertFalse(key.dontCount)
+        assertFalse(key.isTelegram)
+        assertFalse(key.isViber)
+        assertTrue(v2.servers[0].sales.isEmpty())
+        // The old meta still parses exactly as before.
+        assertEquals(1_800_000_000_000L, key.expiresAtEpochMs)
+        assertTrue(key.isCredit)
+        assertEquals(4_000L, key.priceKs)
+    }
+
+    @Test
+    fun v2ExportWithoutSalesOmitsSalesArray() {
+        // A server with no sales exports exactly like before (no "sales"
+        // key at all), so old readers see an unchanged shape.
+        val json = BackupCodec.exportFull(listOf(v2Server()))
+        assertFalse(json.contains("\"sales\""))
+    }
+
+    @Test
+    fun v2ImportSkipsMalformedSaleEntries() {
+        // One bad sale row must not reject the whole backup.
+        val json = """{"version":2,"servers":[{"name":"S","apiUrl":"https://1.2.3.4:8443/X","trustSelfSigned":true,"keys":[
+            {"name":"Alice","password":"pw-1"}
+        ],"sales":[
+            {"keyId":"1","keyName":"Alice","createdAtEpochMs":1767000000000,"termMonths":1,"priceKs":4000},
+            {"keyName":"NoId","createdAtEpochMs":1767000000000},
+            {"keyId":"2","keyName":"NoTime"}
+        ]}]}"""
+        val parsed = BackupCodec.import(json)
+        val v2 = parsed as BackupCodec.BackupFile.V2
+        assertEquals(1, v2.servers[0].sales.size)
+        assertEquals("Alice", v2.servers[0].sales[0].keyName)
+        assertEquals(1, v2.servers[0].sales[0].termMonths)
+        assertNull(v2.servers[0].sales[0].termDays)
     }
 }

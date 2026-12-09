@@ -108,6 +108,36 @@ fun isToday(dayStart: Long, nowMs: Long = System.currentTimeMillis()): Boolean =
 fun formatTime12h(epochMs: Long): String =
     SimpleDateFormat("hh:mm a", Locale.US).format(epochMs)
 
+/** "Dec 9" — short day label, as in the Paid marker note. */
+fun formatShortDay(epochMs: Long): String =
+    SimpleDateFormat("MMM d", Locale.US).format(epochMs)
+
+/**
+ * v1.0.9: the PLAIN key name — the key LIST shows `Name_Exp_D_M_YYYY`
+ * but Sales / Credit / day-detail rows show the name WITHOUT the
+ * `_Exp_...` date suffix ("FOK-SG", not "FOK-SG_Exp_9_3_2027").
+ */
+fun plainKeyName(name: String): String {
+    val idx = name.indexOf("_Exp_")
+    return if (idx >= 0) name.substring(0, idx) else name
+}
+
+/**
+ * v1.0.9: the two-line marker under a paid-credit sale row, e.g.
+ * "Dec 9 --> Dec 11 ( Paid )" (buy date --> paid date). Null when there
+ * is no marker: an ordinary sale, a same-day payment, or the key is gone
+ * (deleted) so the buy day is unknown — never a wrong date.
+ * [keyCreatedAtEpochMs] is the KEY's creation time; [sale] is the sale
+ * record, whose [SaleRecord.createdAtEpochMs] is the payment time.
+ */
+fun paidMarkerNote(keyCreatedAtEpochMs: Long?, sale: SaleRecord): String? {
+    if (!sale.isCredit) return null
+    if (sale.paidAtEpochMs == null) return null
+    val bought = keyCreatedAtEpochMs ?: return null
+    if (dayStartMs(bought) == dayStartMs(sale.createdAtEpochMs)) return null
+    return "${formatShortDay(bought)} --> ${formatShortDay(sale.createdAtEpochMs)} ( Paid )"
+}
+
 /** "Dec 9, 2026" — the Daily Sales day-card date. */
 fun formatDayLabel(dayStartMs: Long): String =
     SimpleDateFormat("MMM d, yyyy", Locale.US).format(dayStartMs)
@@ -131,15 +161,28 @@ data class SaleRow(
     /** "1M" / "95 D" / "" (empty = no term, price only). */
     val termText: String,
     val priceKs: Long?,
+    /** v1.0.9: server/key of the row (for the Paid action on credit rows). */
+    val serverId: String = "",
+    val keyId: String = "",
+    /** v1.0.9: second-line note, e.g. "Dec 9 --> Dec 11 ( Paid )" — null = none. */
+    val paidNote: String? = null,
 )
 
-/** Per-key rows for a day's sales, creation order, numbered from 1. */
-fun saleRows(sales: List<SaleRecord>): List<SaleRow> =
+/**
+ * Per-key rows for a day's sales, creation order, numbered from 1.
+ * Names are PLAIN ([plainKeyName] — no `_Exp_` suffix). [keyCreatedAt]
+ * supplies each sale's key creation time for the Paid marker; when it
+ * returns null the row simply has no marker.
+ */
+fun saleRows(
+    sales: List<SaleRecord>,
+    keyCreatedAt: (SaleRecord) -> Long? = { null },
+): List<SaleRow> =
     sales.sortedWith(compareBy<SaleRecord> { it.createdAtEpochMs }.thenBy { it.id })
         .mapIndexed { index, sale ->
             SaleRow(
                 number = index + 1,
-                name = sale.keyName,
+                name = plainKeyName(sale.keyName),
                 createdTimeText = formatTime12h(sale.createdAtEpochMs),
                 termText = when {
                     sale.termMonths != null -> "${sale.termMonths}M"
@@ -147,6 +190,9 @@ fun saleRows(sales: List<SaleRecord>): List<SaleRow> =
                     else -> ""
                 },
                 priceKs = sale.priceKs,
+                serverId = sale.serverId,
+                keyId = sale.keyId,
+                paidNote = paidMarkerNote(keyCreatedAt(sale), sale),
             )
         }
 
@@ -180,6 +226,38 @@ data class SalesTotals(
 
     /** Day-card amount: "43,000 ks" (grouped). */
     fun amountText(): String = "%,d ks".format(totalKs)
+}
+
+/**
+ * v1.0.9 dialog header with "•" separators — one line, uniform size in
+ * the UI: `Sales • 1 key • 3 M • 10000 ks` (term part omitted when zero;
+ * the amount stays PLAIN, never comma-grouped, as before).
+ */
+fun totalsHeaderText(kind: String, totals: SalesTotals): String {
+    val term = totals.termText()
+    return buildString {
+        append(kind)
+        append(" • ")
+        append(totals.keysText())
+        if (term.isNotEmpty()) {
+            append(" • ")
+            append(term)
+        }
+        append(" • ")
+        append("${totals.totalKs} ks")
+    }
+}
+
+/**
+ * v1.0.9 day-detail dialog header: `Dec 9, 2026 • 2 keys • 4 M • 14000 ks`.
+ * When the full header would be too long for one line (over 34 chars)
+ * the year is dropped — `Dec 9 • 2 keys • 4 M • 14000 ks` — rather than
+ * wrapping or clipping.
+ */
+fun dayDetailHeaderText(dayStartMs: Long, totals: SalesTotals): String {
+    val withYear = totalsHeaderText(formatDayLabel(dayStartMs), totals)
+    if (withYear.length <= 34) return withYear
+    return totalsHeaderText(formatShortDay(dayStartMs), totals)
 }
 
 fun summarizeSales(sales: List<SaleRecord>): SalesTotals = SalesTotals(
@@ -223,3 +301,95 @@ fun salesForMonth(sales: List<SaleRecord>, year: Int, monthZeroBased: Int): List
         val cal = Calendar.getInstance().apply { timeInMillis = sale.createdAtEpochMs }
         cal.get(Calendar.YEAR) == year && cal.get(Calendar.MONTH) == monthZeroBased
     }
+
+// ------------------------------------------------------- v1.0.9 credit ---
+
+/**
+ * v1.0.9: one unpaid credit key, as the drawer section and the Credit
+ * dialog see it. [createdAtEpochMs] is the KEY's creation (issue) time —
+ * null for pre-v1.0.7 keys / old restores, which land in "Unknown date".
+ */
+data class UnpaidCreditKey(
+    val serverId: String,
+    val keyId: String,
+    val name: String,
+    val createdAtEpochMs: Long?,
+    val dataLimitBytes: Long?,
+    val expiresAtEpochMs: Long?,
+    val priceKs: Long?,
+)
+
+/** One day-group of unpaid credit keys; [dayStartMs] null = "Unknown date". */
+data class CreditDayGroup(
+    val dayStartMs: Long?,
+    val keys: List<UnpaidCreditKey>,
+)
+
+/**
+ * v1.0.9: unpaid credit keys GROUPED BY ISSUE DAY, newest day first,
+ * keys inside a day in issue order. Keys with no creation time go in an
+ * "Unknown date" group (dayStartMs null) at the END.
+ */
+fun groupUnpaidCredit(keys: List<UnpaidCreditKey>): List<CreditDayGroup> {
+    val dated = keys.filter { it.createdAtEpochMs != null }
+        .groupBy { dayStartMs(it.createdAtEpochMs!!) }
+        .entries.sortedByDescending { it.key }
+        .map { (day, dayKeys) ->
+            CreditDayGroup(
+                day,
+                dayKeys.sortedWith(
+                    compareBy<UnpaidCreditKey> { it.createdAtEpochMs }.thenBy { it.keyId },
+                ),
+            )
+        }
+    val unknown = keys.filter { it.createdAtEpochMs == null }
+        .sortedBy { it.keyId }
+    return if (unknown.isEmpty()) dated else dated + CreditDayGroup(null, unknown)
+}
+
+/** Term text for one unpaid credit key — "3M" / "95 D" / "" (never "( 3M )"). */
+private fun creditTermText(key: UnpaidCreditKey, presets: List<KeyPreset>): String {
+    val term = deriveTerm(key.priceKs, key.dataLimitBytes, key.expiresAtEpochMs, key.createdAtEpochMs, presets)
+    return when {
+        term.months != null -> "${term.months}M"
+        term.days != null -> "${term.days} D"
+        else -> ""
+    }
+}
+
+/**
+ * v1.0.9: Credit dialog rows — EXACTLY like Sales rows (name, created
+ * time, term, price), numbered from 1 in issue order. Names are plain
+ * (no `_Exp_` suffix); the term has NO parentheses.
+ */
+fun creditSaleRows(keys: List<UnpaidCreditKey>, presets: List<KeyPreset>): List<SaleRow> =
+    keys.sortedWith(
+        compareBy<UnpaidCreditKey> { it.createdAtEpochMs ?: Long.MAX_VALUE }.thenBy { it.keyId },
+    ).mapIndexed { index, key ->
+        SaleRow(
+            number = index + 1,
+            name = plainKeyName(key.name),
+            createdTimeText = key.createdAtEpochMs?.let { formatTime12h(it) } ?: "",
+            termText = creditTermText(key, presets),
+            priceKs = key.priceKs,
+            serverId = key.serverId,
+            keyId = key.keyId,
+        )
+    }
+
+/** v1.0.9: Credit dialog header totals — same shape as Sales totals. */
+fun summarizeCredit(keys: List<UnpaidCreditKey>, presets: List<KeyPreset>): SalesTotals {
+    var months = 0
+    var days = 0
+    for (key in keys) {
+        val term = deriveTerm(key.priceKs, key.dataLimitBytes, key.expiresAtEpochMs, key.createdAtEpochMs, presets)
+        months += term.months ?: 0
+        days += term.days ?: 0
+    }
+    return SalesTotals(
+        keys = keys.size,
+        totalMonths = months,
+        totalDays = days,
+        totalKs = keys.sumOf { it.priceKs ?: 0L },
+    )
+}

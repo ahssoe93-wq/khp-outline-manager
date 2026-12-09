@@ -22,7 +22,6 @@ import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.KeyPresets
-import com.khp.outline.manager.domain.ServerCreateResult
 import com.khp.outline.manager.domain.SharedPrefsUsageSnapshotStore
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageAlert
@@ -72,10 +71,11 @@ fun sortKeyRows(rows: List<KeyRow>, mode: SortMode): List<KeyRow> = when (mode) 
 fun filterExpiredRows(rows: List<KeyRow>, hideExpired: Boolean): List<KeyRow> =
     if (hideExpired) rows.filter { !it.isExpired } else rows
 
-/** v1.0.6: a key's sold term in months, from the user's own presets — price
- *  match first (4,000 Ks = 1M, 7,000 = 2M, 10,000 = 3M), then GB-limit
- *  match (400/1000/1500 GB). Null = custom (neither matches). No issue
- *  timestamp is stored on a key, so duration can't be used. */
+/** v1.0.9: GB is provided for Add key — a preset is selected (its GB
+ *  counts) or a Custom GB over 0 was typed. Name-only + no GB must not
+ *  create a key. */
+fun hasGbForCreate(selectedPreset: KeyPreset?, customGbText: String): Boolean =
+    selectedPreset != null || (customGbText.trim().toLongOrNull() ?: 0L) > 0L
 fun termMonthsFor(row: KeyRow, presets: List<KeyPreset>): Int? {
     row.priceKs?.let { price ->
         presets.firstOrNull { it.priceKs == price }?.let { return it.months }
@@ -449,81 +449,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /**
-     * v1.0.8: create ONE key on several servers at once. The base name is
-     * suffixed per server by the repository ("KHP-VPN2" -> "KHP-VPN2-SG"
-     * on SG-FREE); the same GB / expiry / credit / price / flags apply to
-     * every server. Each server is attempted INDEPENDENTLY: a failure on
-     * one never stops the others, and [onResult] reports exactly which
-     * server got the key, which already had it, and which failed. One
-     * multi-create at a time (same guard as [createKey]).
-     *
-     * A sale is recorded per server by the existing repository rule (one
-     * sale per created key when it counts as a sale); a server that
-     * already had the key records nothing. Today's sales are reloaded
-     * when the selected server is among the attempted ones.
-     */
-    fun createKeyOnServers(
-        serverIds: List<String>,
-        gb: Long? = null,
-        expiresAtEpochMs: Long? = null,
-        isCredit: Boolean = false,
-        priceKs: Long? = null,
-        baseName: String,
-        termMonths: Int? = null,
-        dontCount: Boolean = false,
-        isTelegram: Boolean = false,
-        isViber: Boolean = false,
-        onResult: ((List<ServerCreateResult>) -> Unit)? = null,
-    ) {
-        if (_isCreatingKey.value) return
-        if (serverIds.isEmpty()) return
-        viewModelScope.launch {
-            _isCreatingKey.value = true
-            val results = repo.createKeyOnServers(
-                serverIds, gb, expiresAtEpochMs, isCredit, priceKs, baseName,
-                termMonths = termMonths, dontCount = dontCount,
-                isTelegram = isTelegram, isViber = isViber,
-            )
-            _isCreatingKey.value = false
-            val selected = _selectedServerId.value
-            if (selected != null && results.any { it.serverId == selected }) {
-                loadSalesToday(selected)
-            }
-            onResult?.invoke(results)
-        }
-    }
-
-    /**
-     * v1.0.8: the preset variant of [createKeyOnServers] — the same preset
-     * on every ticked server, expiry by the preset night-12 rule
-     * ([ExpiryInput.presetExpiryEpochMs]), exactly as [createKeyWithPreset].
-     */
-    fun createKeyOnServersWithPreset(
-        preset: KeyPreset,
-        serverIds: List<String>,
-        isCredit: Boolean = false,
-        baseName: String,
-        dontCount: Boolean = false,
-        isTelegram: Boolean = false,
-        isViber: Boolean = false,
-        onResult: ((List<ServerCreateResult>) -> Unit)? = null,
-    ) {
-        createKeyOnServers(
-            serverIds = serverIds,
-            gb = preset.gb,
-            expiresAtEpochMs = ExpiryInput.presetExpiryEpochMs(preset.months),
-            isCredit = isCredit,
-            priceKs = preset.priceKs,
-            baseName = baseName,
-            termMonths = preset.months,
-            dontCount = dontCount,
-            isTelegram = isTelegram,
-            isViber = isViber,
-            onResult = onResult,
-        )
-    }
-
     /** v1.0.8: the display row for a key just created (or already existing) — for Create & Copy. */
     suspend fun keyRowFor(serverId: String, keyId: String): KeyRow? = repo.getKeyRow(serverId, keyId)
 
@@ -640,6 +565,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repo.markKeyPaidAndRecordSale(serverId, keyId)
             loadSalesToday(serverId)
+            // v1.0.9: the drawer totals line + unpaid-credit section read
+            // all sales, so they refresh too when a credit is paid.
+            loadAllSales()
         }
     }
 

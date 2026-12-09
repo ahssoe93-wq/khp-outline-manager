@@ -3,17 +3,27 @@ package com.khp.outline.manager
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.SaleTerm
+import com.khp.outline.manager.domain.SalesTotals
 import com.khp.outline.manager.domain.closedDays
+import com.khp.outline.manager.domain.creditSaleRows
+import com.khp.outline.manager.domain.dayDetailHeaderText
 import com.khp.outline.manager.domain.deriveTerm
 import com.khp.outline.manager.domain.formatDayLabel
 import com.khp.outline.manager.domain.formatMonthLabel
+import com.khp.outline.manager.domain.groupUnpaidCredit
+import com.khp.outline.manager.domain.paidMarkerNote
+import com.khp.outline.manager.domain.plainKeyName
 import com.khp.outline.manager.domain.saleRows
 import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.domain.salesForMonth
 import com.khp.outline.manager.domain.salesToday
+import com.khp.outline.manager.domain.summarizeCredit
 import com.khp.outline.manager.domain.summarizeSales
+import com.khp.outline.manager.domain.totalsHeaderText
+import com.khp.outline.manager.domain.UnpaidCreditKey
 import java.util.Calendar
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,6 +55,8 @@ class DailySalesTest {
         days: Int? = null,
         price: Long? = null,
         serverId: String = "sg",
+        isCredit: Boolean = false,
+        paidAt: Long? = null,
     ) = SaleRecord(
         serverId = serverId,
         serverName = "SG-FREE",
@@ -53,6 +65,24 @@ class DailySalesTest {
         createdAtEpochMs = atMs,
         termMonths = months,
         termDays = days,
+        priceKs = price,
+        isCredit = isCredit,
+        paidAtEpochMs = paidAt,
+    )
+
+    private fun creditKey(
+        name: String,
+        createdAt: Long?,
+        price: Long? = null,
+        gbBytes: Long? = null,
+        expiresAt: Long? = null,
+    ) = UnpaidCreditKey(
+        serverId = "sg",
+        keyId = "k-$name",
+        name = name,
+        createdAtEpochMs = createdAt,
+        dataLimitBytes = gbBytes,
+        expiresAtEpochMs = expiresAt,
         priceKs = price,
     )
 
@@ -164,6 +194,143 @@ class DailySalesTest {
     fun dayAndMonthLabels() {
         assertEquals("Dec 9, 2026", formatDayLabel(at(9, Calendar.DECEMBER, 2026, 0, 0)))
         assertEquals("December 2026", formatMonthLabel(2026, Calendar.DECEMBER))
+    }
+
+    // ------------------------------------------------------------ v1.0.9 ---
+
+    @Test
+    fun plainNameStripsExpSuffix() {
+        assertEquals("FOK-SG", plainKeyName("FOK-SG_Exp_9_3_2027"))
+        assertEquals("aaa-JP", plainKeyName("aaa-JP"))
+        assertEquals("KoKo", plainKeyName("KoKo"))
+    }
+
+    @Test
+    fun totalsHeaderTextUsesBullets() {
+        val one = summarizeSales(
+            listOf(sale("A", at(9, Calendar.DECEMBER, 2026, 6, 24), months = 3, price = 10_000)),
+        )
+        assertEquals("Sales • 1 key • 3 M • 10000 ks", totalsHeaderText("Sales", one))
+        assertEquals("Credit • 1 key • 3 M • 10000 ks", totalsHeaderText("Credit", one))
+        val noTerm = summarizeSales(
+            listOf(sale("D", at(9, Calendar.DECEMBER, 2026, 9, 0), price = 5_000)),
+        )
+        assertEquals("Sales • 1 key • 5000 ks", totalsHeaderText("Sales", noTerm))
+    }
+
+    @Test
+    fun dayDetailHeaderDropsYearWhenTooLong() {
+        // His Dec 9 screenshot: 2 keys, 4 M, 14,000 ks — the full header
+        // (37 chars) would wrap, so the year is dropped.
+        val dec9 = SalesTotals(keys = 2, totalMonths = 4, totalDays = 0, totalKs = 14_000)
+        assertEquals(
+            "Dec 9 • 2 keys • 4 M • 14000 ks",
+            dayDetailHeaderText(at(9, Calendar.DECEMBER, 2026, 0, 0), dec9),
+        )
+        // A short header keeps the year.
+        val one = SalesTotals(keys = 1, totalMonths = 0, totalDays = 0, totalKs = 4_000)
+        assertEquals(
+            "Dec 9, 2026 • 1 key • 4000 ks",
+            dayDetailHeaderText(at(9, Calendar.DECEMBER, 2026, 0, 0), one),
+        )
+    }
+
+    @Test
+    fun paidMarkerNextDayPayment() {
+        val bought = at(9, Calendar.DECEMBER, 2026, 6, 24)
+        val paid = at(11, Calendar.DECEMBER, 2026, 10, 0)
+        val sale = sale("FOK-SG", paid, months = 3, price = 10_000, isCredit = true, paidAt = paid)
+        assertEquals("Dec 9 --> Dec 11 ( Paid )", paidMarkerNote(bought, sale))
+    }
+
+    @Test
+    fun paidMarkerSameDayPaymentIsNone() {
+        val bought = at(9, Calendar.DECEMBER, 2026, 6, 24)
+        val paid = at(9, Calendar.DECEMBER, 2026, 23, 0)
+        val sale = sale("FOK-SG", paid, months = 3, price = 10_000, isCredit = true, paidAt = paid)
+        assertNull(paidMarkerNote(bought, sale))
+    }
+
+    @Test
+    fun paidMarkerNoMarkerWhenKeyGoneOrNotCredit() {
+        val paid = at(11, Calendar.DECEMBER, 2026, 10, 0)
+        val creditSale = sale("FOK-SG", paid, months = 3, price = 10_000, isCredit = true, paidAt = paid)
+        // Key deleted: buy day unknown — no marker rather than a wrong one.
+        assertNull(paidMarkerNote(null, creditSale))
+        // Ordinary (non-credit) sale: never a marker.
+        val plainSale = sale("KoKo", paid, months = 1, price = 4_000)
+        assertNull(paidMarkerNote(at(9, Calendar.DECEMBER, 2026, 6, 24), plainSale))
+        // Unpaid credit sale: no payment yet, no marker.
+        val unpaid = sale("aaa-JP", paid, months = 3, price = 10_000, isCredit = true, paidAt = null)
+        assertNull(paidMarkerNote(at(9, Calendar.DECEMBER, 2026, 6, 24), unpaid))
+    }
+
+    @Test
+    fun saleRowsCarryPlainNameAndPaidNote() {
+        val bought = at(9, Calendar.DECEMBER, 2026, 6, 24)
+        val paid = at(11, Calendar.DECEMBER, 2026, 10, 0)
+        val sales = listOf(
+            sale("FOK-SG_Exp_9_3_2027", paid, months = 3, price = 10_000, isCredit = true, paidAt = paid),
+        )
+        val rows = saleRows(sales) { bought }
+        assertEquals("FOK-SG", rows[0].name)
+        assertEquals("Dec 9 --> Dec 11 ( Paid )", rows[0].paidNote)
+        assertEquals("10:00 AM", rows[0].createdTimeText)
+        // Without a key lookup there is no marker.
+        assertNull(saleRows(sales)[0].paidNote)
+    }
+
+    @Test
+    fun creditGroupsByIssueDayWithUnknownLast() {
+        val keys = listOf(
+            creditKey("B", at(9, Calendar.DECEMBER, 2026, 8, 0), price = 4_000),
+            creditKey("Old", null, price = 5_000),
+            creditKey("A", at(9, Calendar.DECEMBER, 2026, 6, 24), price = 10_000),
+            creditKey("C", at(8, Calendar.DECEMBER, 2026, 19, 0), price = 7_000),
+        )
+        val groups = groupUnpaidCredit(keys)
+        assertEquals(3, groups.size)
+        // Newest day first, keys inside a day in issue order.
+        assertEquals(at(9, Calendar.DECEMBER, 2026, 0, 0), groups[0].dayStartMs)
+        assertEquals(listOf("A", "B"), groups[0].keys.map { it.name })
+        assertEquals(at(8, Calendar.DECEMBER, 2026, 0, 0), groups[1].dayStartMs)
+        assertEquals(listOf("C"), groups[1].keys.map { it.name })
+        // Unknown date is last.
+        assertNull(groups[2].dayStartMs)
+        assertEquals(listOf("Old"), groups[2].keys.map { it.name })
+    }
+
+    @Test
+    fun creditRowsLookLikeSalesRowsWithoutParens() {
+        val keys = listOf(
+            creditKey(
+                "aaa-JP_Exp_9_3_2027",
+                at(9, Calendar.DECEMBER, 2026, 6, 24),
+                price = 10_000, gbBytes = 1_500_000_000_000L,
+            ),
+            creditKey("NoDate", null, price = 5_000),
+        )
+        val rows = creditSaleRows(keys, presets)
+        assertEquals(listOf(1, 2), rows.map { it.number })
+        assertEquals("aaa-JP", rows[0].name)
+        assertEquals("06:24 AM", rows[0].createdTimeText)
+        assertEquals("3M", rows[0].termText)
+        assertTrue(rows.none { it.termText.contains("(") || it.termText.contains(")") })
+        assertEquals(10_000L, rows[0].priceKs)
+        // A key with no creation time has no time and sorts last.
+        assertEquals("", rows[1].createdTimeText)
+        assertEquals("NoDate", rows[1].name)
+    }
+
+    @Test
+    fun creditTotalsMatchSalesTotalsShape() {
+        val keys = listOf(
+            creditKey("A", at(9, Calendar.DECEMBER, 2026, 6, 24), price = 10_000, gbBytes = 1_500_000_000_000L),
+            creditKey("B", at(9, Calendar.DECEMBER, 2026, 8, 0), price = 4_000, gbBytes = 400_000_000_000L),
+        )
+        val totals = summarizeCredit(keys, presets)
+        assertEquals(SalesTotals(keys = 2, totalMonths = 4, totalDays = 0, totalKs = 14_000), totals)
+        assertEquals("Credit • 2 keys • 4 M • 14000 ks", totalsHeaderText("Credit", totals))
     }
 
     @Test

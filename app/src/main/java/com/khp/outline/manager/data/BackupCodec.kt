@@ -13,6 +13,11 @@ import org.json.JSONObject
  * password, data limit and local meta (expiry, credit, price, paid). Restore
  * recreates keys with the SAME passwords, so old customer links keep working.
  *
+ * v1.0.9 (still version 2, all new fields optional): each key also carries
+ * its creation time + dontCount / TG / VIBER flags, and each server carries
+ * a "sales" array with its sales ledger. Old v2 files without them import
+ * exactly as before (null / false / empty).
+ *
  * WARNING: a v2 file contains Management API URLs AND every key password.
  * Anyone holding the file has full control of the servers and keys. Keep it
  * private; never share it.
@@ -39,6 +44,36 @@ object BackupCodec {
         val paidAtEpochMs: Long?,
         /** v1.0.8: source server of a moved key (null = never moved). */
         val movedFromServer: String? = null,
+        /**
+         * v1.0.9: creation time (null = unknown / key made before v1.0.7).
+         * Absent in older files; restore must not wipe an existing value.
+         */
+        val createdAtEpochMs: Long? = null,
+        /** v1.0.9: "Don't count as a sale" flag (false in older files). */
+        val dontCount: Boolean = false,
+        /** v1.0.9: TG badge flag (false in older files). */
+        val isTelegram: Boolean = false,
+        /** v1.0.9: VIBER badge flag (false in older files). */
+        val isViber: Boolean = false,
+    )
+
+    /**
+     * v1.0.9: one recorded sale, nested inside its server's object in the
+     * v2 file (keeps per-server auto-backup files self-contained). All
+     * fields mirror [SaleRecord]; [createdAtEpochMs] is the SALE time
+     * (creation / renewal / payment), not the key's creation time.
+     * Nullable fields are omitted from the JSON when null.
+     */
+    data class FullBackupSale(
+        val keyId: String,
+        val keyName: String,
+        val createdAtEpochMs: Long,
+        val termMonths: Int?,
+        val termDays: Int?,
+        val priceKs: Long?,
+        val isCredit: Boolean = false,
+        val paidAtEpochMs: Long? = null,
+        val dontCount: Boolean = false,
     )
 
     /** v2: one server with its keys. */
@@ -49,6 +84,8 @@ object BackupCodec {
         val certSha256: String?,
         val shareDomain: String?,
         val keys: List<FullBackupKey>,
+        /** v1.0.9: this server's sales ledger (empty in older files). */
+        val sales: List<FullBackupSale> = emptyList(),
     )
 
     sealed interface BackupFile {
@@ -100,6 +137,28 @@ object BackupCodec {
                     if (k.priceKs != null) put("priceKs", k.priceKs)
                     if (k.paidAtEpochMs != null) put("paidAtEpochMs", k.paidAtEpochMs)
                     if (k.movedFromServer != null) put("movedFromServer", k.movedFromServer)
+                    // v1.0.9: only when present/true, so old readers ignore
+                    // them and old files stay byte-compatible in shape.
+                    if (k.createdAtEpochMs != null) put("createdAtEpochMs", k.createdAtEpochMs)
+                    if (k.dontCount) put("dontCount", true)
+                    if (k.isTelegram) put("isTelegram", true)
+                    if (k.isViber) put("isViber", true)
+                })
+            }
+            // v1.0.9: this server's sales ledger. Omitted when empty, so a
+            // server with no sales exports exactly like before.
+            val salesArr = JSONArray()
+            for (sale in s.sales) {
+                salesArr.put(JSONObject().apply {
+                    put("keyId", sale.keyId)
+                    put("keyName", sale.keyName)
+                    put("createdAtEpochMs", sale.createdAtEpochMs)
+                    if (sale.termMonths != null) put("termMonths", sale.termMonths)
+                    if (sale.termDays != null) put("termDays", sale.termDays)
+                    if (sale.priceKs != null) put("priceKs", sale.priceKs)
+                    put("isCredit", sale.isCredit)
+                    if (sale.paidAtEpochMs != null) put("paidAtEpochMs", sale.paidAtEpochMs)
+                    put("dontCount", sale.dontCount)
                 })
             }
             arr.put(JSONObject().apply {
@@ -109,6 +168,7 @@ object BackupCodec {
                 if (s.certSha256 != null) put("certSha256", s.certSha256)
                 if (s.shareDomain != null) put("shareDomain", s.shareDomain)
                 put("keys", keysArr)
+                if (salesArr.length() > 0) put("sales", salesArr)
             })
         }
         return JSONObject().apply {
@@ -194,7 +254,37 @@ object BackupCodec {
                         paidAtEpochMs = if (ko.isNull("paidAtEpochMs")) null else ko.optLong("paidAtEpochMs"),
                         // v1.0.8: absent in older files -> null (never moved).
                         movedFromServer = ko.optString("movedFromServer", "").ifEmpty { null },
+                        // v1.0.9: absent in older files -> null / false.
+                        createdAtEpochMs = if (ko.isNull("createdAtEpochMs")) null else ko.optLong("createdAtEpochMs"),
+                        dontCount = ko.optBoolean("dontCount", false),
+                        isTelegram = ko.optBoolean("isTelegram", false),
+                        isViber = ko.optBoolean("isViber", false),
                     )
+                }
+                // v1.0.9: the sales ledger. Absent in older files -> empty.
+                // A malformed entry is skipped (sales are secondary data;
+                // one bad row must not reject the whole backup).
+                val sales = mutableListOf<FullBackupSale>()
+                val salesArr = o.optJSONArray("sales")
+                if (salesArr != null) {
+                    for (j in 0 until salesArr.length()) {
+                        val so = salesArr.optJSONObject(j) ?: continue
+                        val keyId = so.optString("keyId", "")
+                        val keyName = so.optString("keyName", "")
+                        if (keyId.isEmpty() || keyName.isEmpty()) continue
+                        if (so.isNull("createdAtEpochMs")) continue
+                        sales += FullBackupSale(
+                            keyId = keyId,
+                            keyName = keyName,
+                            createdAtEpochMs = so.optLong("createdAtEpochMs"),
+                            termMonths = if (so.isNull("termMonths")) null else so.optInt("termMonths"),
+                            termDays = if (so.isNull("termDays")) null else so.optInt("termDays"),
+                            priceKs = if (so.isNull("priceKs")) null else so.optLong("priceKs"),
+                            isCredit = so.optBoolean("isCredit", false),
+                            paidAtEpochMs = if (so.isNull("paidAtEpochMs")) null else so.optLong("paidAtEpochMs"),
+                            dontCount = so.optBoolean("dontCount", false),
+                        )
+                    }
                 }
                 servers += FullBackupServer(
                     name = o.getString("name"),
@@ -203,6 +293,7 @@ object BackupCodec {
                     certSha256 = if (o.has("certSha256")) o.optString("certSha256", null) else null,
                     shareDomain = if (o.has("shareDomain")) o.optString("shareDomain", null) else null,
                     keys = keys,
+                    sales = sales,
                 )
             }
             BackupFile.V2(servers)

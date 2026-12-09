@@ -253,4 +253,16 @@
     <string name="update_later">နောက်မှ</string>
     <string name="update_download_failed">ဒေါင်းလုဒ် မအောင်မြင်ပါ။ ထပ်ကြိုးစားပါ။</string>
     <string name="update_check_failed">အပ်ဒိတ် စစ်ဆေး၍ မရပါ။ ထပ်ကြိုးစားပါ။</string>
+    <!-- v1.0.9 -->
+    <string name="enter_gb">GB ထည့်ပါ</string>
+    <string name="credit_one_line">အကြွေး - ဝယ်သူက နောက်မှ ပေးမည်</string>
+    <string name="copy_key">သော့ ကူးရန်</string>
+    <string name="qr_code_label">QR Code</string>
+    <string name="edit_key_label">သော့ ပြင်ရန်</string>
+    <string name="change_server_label">ဆာဗာ ပြောင်းရန်</string>
+    <string name="credits_unpaid_yet">အကြွေး - မပေးရသေး</string>
+    <string name="unknown_date">ရက် မသိပါ</string>
+    <string name="no_sales_today">ဒီနေ့ ရောင်းရငွေ မရှိသေးပါ</string>
+    <string name="no_credit_waiting">စောင့်နေတဲ့ အကြွေး မရှိပါ</string>
+    <string name="today_sales_totals">ယနေ့: %1$s • %2$s</string>
 </resources>

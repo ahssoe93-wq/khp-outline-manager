@@ -12,9 +12,7 @@ import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.AutoName
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.MoveKey
-import com.khp.outline.manager.domain.MultiCreate
 import com.khp.outline.manager.domain.RestorePlan
-import com.khp.outline.manager.domain.ServerCreateResult
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.domain.closedDays
@@ -377,72 +375,6 @@ class OutlineRepository(
         db.keyDao().upsert(key.copy(paidAtEpochMs = System.currentTimeMillis()))
     }
 
-    // ---------- v1.0.8: create one key on several servers at once ----------
-
-    /**
-     * Create ONE key on several servers at once (v1.0.8, user 2026-12-09
-     * ~03:06–03:08). The base name is suffixed per server by
-     * [MultiCreate.suffixedKeyName] ("KHP-VPN2" -> "KHP-VPN2-SG" on
-     * SG-FREE); the same GB / expiry / credit / price / flags apply to
-     * every server.
-     *
-     * Each server is attempted INDEPENDENTLY, in the order given: a
-     * failure on one never stops the others, and the returned list
-     * reports exactly which server got the key, which already had it,
-     * and which failed. A server that already has a key with the
-     * suffixed name is skipped ([ServerCreateResult.AlreadyCreated]) —
-     * never duplicated — so a retry that re-runs only the failed
-     * servers is safe even when tapped twice. Unknown / duplicate
-     * server ids report [ServerCreateResult.Failed] / are created once.
-     *
-     * Sales follow the existing per-server rule: each [createKey] call
-     * records a sale when the key counts as one (price set, not
-     * dontCount, not credit) — one sale per created key, none for a
-     * server that already had the key.
-     */
-    suspend fun createKeyOnServers(
-        serverIds: List<String>,
-        gb: Long? = null,
-        expiresAtEpochMs: Long? = null,
-        isCredit: Boolean = false,
-        priceKs: Long? = null,
-        baseName: String,
-        termMonths: Int? = null,
-        dontCount: Boolean = false,
-        isTelegram: Boolean = false,
-        isViber: Boolean = false,
-    ): List<ServerCreateResult> = withContext(Dispatchers.IO) {
-        val results = mutableListOf<ServerCreateResult>()
-        for (serverId in serverIds.distinct()) {
-            val entity = db.serverDao().getById(serverId)
-            if (entity == null) {
-                results += ServerCreateResult.Failed(serverId)
-                continue
-            }
-            val suffixed = MultiCreate.suffixedKeyName(
-                baseName, entity.displayName.ifBlank { entity.serverName },
-            )
-            // Best-effort refresh so the name-exists check sees the
-            // server's truth (same as moveKey); a failed refresh falls
-            // back to the cache and the create can still proceed.
-            runCatching { refreshServer(serverId) }
-            val existing = db.keyDao().getForServer(serverId)
-                .firstOrNull { it.name == suffixed }
-            if (existing != null) {
-                results += ServerCreateResult.AlreadyCreated(serverId, existing.keyId)
-                continue
-            }
-            val newId = createKey(
-                serverId, gb, expiresAtEpochMs, isCredit, priceKs, suffixed,
-                termMonths = termMonths, dontCount = dontCount,
-                isTelegram = isTelegram, isViber = isViber,
-            )
-            if (newId != null) results += ServerCreateResult.Created(serverId, newId)
-            else results += ServerCreateResult.Failed(serverId)
-        }
-        results
-    }
-
     // ---------- v1.0.7: sales recording ----------
 
     /**
@@ -599,6 +531,20 @@ class OutlineRepository(
         /** v1.0.8: applied only when non-null — an old backup file with no
          *  value must not wipe a badge the key already has. */
         movedFromServer: String? = null,
+        /**
+         * v1.0.9: creation time, applied only when non-null — an old backup
+         * file with no value must not wipe the creation time the key
+         * already has (it is what puts the key in a day's sales).
+         */
+        createdAtEpochMs: Long? = null,
+        /**
+         * v1.0.9: applied only when true — the codec writes these flags
+         * only when true, so false means "absent in the file", and an old
+         * file must not clear a badge the key already has.
+         */
+        dontCount: Boolean = false,
+        isTelegram: Boolean = false,
+        isViber: Boolean = false,
     ) {
         val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
         db.keyDao().upsert(
@@ -608,6 +554,10 @@ class OutlineRepository(
                 paidAtEpochMs = paidAtEpochMs,
                 expiresAtEpochMs = expiresAtEpochMs,
                 movedFromServer = movedFromServer ?: key.movedFromServer,
+                createdAtEpochMs = createdAtEpochMs ?: key.createdAtEpochMs,
+                dontCount = dontCount || key.dontCount,
+                isTelegram = isTelegram || key.isTelegram,
+                isViber = isViber || key.isViber,
             ),
         )
     }
@@ -869,8 +819,31 @@ class OutlineRepository(
                 priceKs = key.priceKs,
                 paidAtEpochMs = key.paidAtEpochMs,
                 movedFromServer = key.movedFromServer,
+                // v1.0.9: creation time + sale flags travel with the key,
+                // so a restore keeps the key in its day's sales + badges.
+                createdAtEpochMs = key.createdAtEpochMs,
+                dontCount = key.dontCount,
+                isTelegram = key.isTelegram,
+                isViber = key.isViber,
             )
         }
+        // v1.0.9: this server's sales ledger travels inside its own
+        // server object (per-server auto-backup files stay self-contained).
+        val sales = db.saleDao().getAll()
+            .filter { it.serverId == server.id }
+            .map { sale ->
+                BackupCodec.FullBackupSale(
+                    keyId = sale.keyId,
+                    keyName = sale.keyName,
+                    createdAtEpochMs = sale.createdAtEpochMs,
+                    termMonths = sale.termMonths,
+                    termDays = sale.termDays,
+                    priceKs = sale.priceKs,
+                    isCredit = sale.isCredit,
+                    paidAtEpochMs = sale.paidAtEpochMs,
+                    dontCount = sale.dontCount,
+                )
+            }
         return BackupCodec.FullBackupServer(
             name = server.displayName,
             apiUrl = apiUrl,
@@ -878,6 +851,7 @@ class OutlineRepository(
             certSha256 = server.certSha256,
             shareDomain = server.shareDomain,
             keys = keys,
+            sales = sales,
         ) to skipped
     }
 
@@ -947,6 +921,10 @@ class OutlineRepository(
      * the password, the just-created key is deleted and the rest of that
      * server's keys are counted failed (creating them with new passwords
      * would silently break the old links).
+     *
+     * v1.0.9: also restores each key's creation time + dontCount / TG /
+     * VIBER flags, and the server's sales ledger (duplicate-protected,
+     * existing sales never deleted) — see [restoreSales].
      */
     suspend fun restoreFullBackup(
         servers: List<BackupCodec.FullBackupServer>,
@@ -1046,6 +1024,13 @@ class OutlineRepository(
                                             paidAtEpochMs = action.backup.paidAtEpochMs,
                                             movedFromServer = action.backup.movedFromServer
                                                 ?: key.movedFromServer,
+                                            // v1.0.9: a freshly recreated key
+                                            // has no local state yet, so the
+                                            // backup's values apply as-is.
+                                            createdAtEpochMs = action.backup.createdAtEpochMs,
+                                            dontCount = action.backup.dontCount,
+                                            isTelegram = action.backup.isTelegram,
+                                            isViber = action.backup.isViber,
                                         ),
                                     )
                                 }
@@ -1072,6 +1057,12 @@ class OutlineRepository(
                                     paidAtEpochMs = action.backup.paidAtEpochMs,
                                     expiresAtEpochMs = action.backup.expiresAtEpochMs,
                                     movedFromServer = action.backup.movedFromServer,
+                                    // v1.0.9: creation time + flags (applied
+                                    // only when the backup carries them).
+                                    createdAtEpochMs = action.backup.createdAtEpochMs,
+                                    dontCount = action.backup.dontCount,
+                                    isTelegram = action.backup.isTelegram,
+                                    isViber = action.backup.isViber,
                                 )
                                 keysUpdated++
                             } catch (e: Exception) {
@@ -1086,15 +1077,69 @@ class OutlineRepository(
                                 paidAtEpochMs = action.backup.paidAtEpochMs,
                                 expiresAtEpochMs = action.backup.expiresAtEpochMs,
                                 movedFromServer = action.backup.movedFromServer,
+                                // v1.0.9: creation time + flags (applied
+                                // only when the backup carries them).
+                                createdAtEpochMs = action.backup.createdAtEpochMs,
+                                dontCount = action.backup.dontCount,
+                                isTelegram = action.backup.isTelegram,
+                                isViber = action.backup.isViber,
                             )
                             keysSkipped++
                         }
                     }
                 }
+                // v1.0.9: restore this server's sales ledger. Duplicate-
+                // protected (see restoreSales), and existing sales are
+                // never deleted. Runs even when some keys failed — sales
+                // are history, independent of the keys' fate.
+                restoreSales(
+                    serverId,
+                    entity.displayName.ifBlank { entity.serverName },
+                    s.sales,
+                )
                 serversRestored++
             }
             RestoreReport(serversRestored, keysCreated, keysUpdated, keysSkipped, failedServers, failedKeys)
         }
+
+    /**
+     * v1.0.9: write one server's backed-up sales back into the ledger.
+     * Duplicate-protected on (keyId, sale time, price): a sale already
+     * present for this server is skipped, so restoring the same file
+     * twice never double-counts. Existing rows are never deleted — a
+     * restore only ADDS rows that are missing.
+     */
+    private suspend fun restoreSales(
+        serverId: String,
+        serverName: String,
+        sales: List<BackupCodec.FullBackupSale>,
+    ) {
+        if (sales.isEmpty()) return
+        val seen = db.saleDao().getAll()
+            .filter { it.serverId == serverId }
+            .map { Triple(it.keyId, it.createdAtEpochMs, it.priceKs) }
+            .toHashSet()
+        for (sale in sales) {
+            val identity = Triple(sale.keyId, sale.createdAtEpochMs, sale.priceKs)
+            if (identity in seen) continue
+            db.saleDao().insert(
+                SaleRecord(
+                    serverId = serverId,
+                    serverName = serverName,
+                    keyId = sale.keyId,
+                    keyName = sale.keyName,
+                    createdAtEpochMs = sale.createdAtEpochMs,
+                    termMonths = sale.termMonths,
+                    termDays = sale.termDays,
+                    priceKs = sale.priceKs,
+                    isCredit = sale.isCredit,
+                    paidAtEpochMs = sale.paidAtEpochMs,
+                    dontCount = sale.dontCount,
+                ),
+            )
+            seen += identity
+        }
+    }
 
     /** Build the legacy v1 backup payload (kept for the v1 export path). */
     suspend fun buildBackup(): List<BackupCodec.BackupServer> = withContext(Dispatchers.IO) {
