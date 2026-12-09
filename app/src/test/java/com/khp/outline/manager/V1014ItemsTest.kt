@@ -148,21 +148,22 @@ class V1014ItemsTest {
         )
     }
 
+    // v1.0.15: SUPERSEDED — the pill is now a RED "OFF" pill (sample
+    // v1015-off-pill-sample.png). The grey Disabled pill is gone; the
+    // menu ON/OFF switch stays as built in v1.0.14.
     @Test
-    fun `card renders the grey Disabled pill, never a red OFF pill`() {
+    fun `card renders the red OFF pill`() {
         val source = mainActivitySource()
         assertTrue(source.contains("DisabledBadge()"))
-        assertTrue(source.contains("R.string.disabled_badge"))
-        // Option B (red OFF pill) was NOT chosen: no literal OFF pill
-        // text anywhere, and the badge itself is fixed grey.
-        assertFalse("red OFF pill text found", source.contains("text = \"OFF\""))
+        assertTrue(source.contains("R.string.off_badge"))
         val badge = functionSource(
             source,
             "private fun DisabledBadge()",
             "private fun KeyMenuDialog(",
         )
-        assertTrue(badge.contains("Color(0xFF4A504A)"))
-        assertFalse(badge.contains("KhpColors.Red"))
+        assertTrue(badge.contains("KhpColors.Red"))
+        assertFalse(badge.contains("Color(0xFF4A504A)"))
+        assertFalse(badge.contains("R.string.disabled_badge"))
     }
 
     // ---------------------------------------------- item 1: menu switch row ---
@@ -202,17 +203,22 @@ class V1014ItemsTest {
 
     // ------------------------------------------- item 2: Add Key heights ---
 
+    // v1.0.15: SUPERSEDED — fields are now 60dp ("a touch taller with
+    // more inner padding", sample v1015-addkey-sample.png); the compact
+    // preset rows tightened to 4dp so the dialog still fits one screen.
+    // Nothing removed.
     @Test
-    fun `Add Key fields are 56dp with no scroll and nothing removed`() {
+    fun `Add Key fields are 60dp with no scroll and nothing removed`() {
         val source = mainActivitySource()
         val addKey = functionSource(
             source,
             "private fun AddKeyDialog(",
             "private fun CheckBoxCard(",
         )
-        // 56dp is the Material3 OutlinedTextField design height; the
-        // v1.0.13 forced 48dp clipped typed text at the bottom.
-        assertTrue(addKey.contains("height(56.dp)"))
+        // 60dp is a touch taller than the v1.0.14 56dp, so the text sits
+        // fully clear; 48dp clipped typed text at the bottom (v1.0.13).
+        assertTrue(addKey.contains("height(60.dp)"))
+        assertFalse("a 56dp field survives in Add Key", addKey.contains("height(56.dp)"))
         assertFalse("a 48dp field survives in Add Key", addKey.contains("height(48.dp)"))
         // One screen, no scroll — the dialog must never scroll.
         assertFalse(addKey.contains("verticalScroll"))
@@ -234,11 +240,11 @@ class V1014ItemsTest {
         // Custom expiry date field is still present (via the picker).
         assertTrue(addKey.contains("DatePickerField("))
         // GB + price still share ONE side-by-side row: exactly two
-        // half-width 56dp fields in the dialog (plain substring
+        // half-width 60dp fields in the dialog (plain substring
         // count — the parens make this a bad regex).
         assertEquals(
             2,
-            addKey.split("Modifier.weight(1f).height(56.dp)").size - 1,
+            addKey.split("Modifier.weight(1f).height(60.dp)").size - 1,
         )
         // The date field's compact height moved with the rest.
         val dateField = functionSource(
@@ -246,7 +252,8 @@ class V1014ItemsTest {
             "private fun DatePickerField(",
             "private fun PresetRow(",
         )
-        assertTrue(dateField.contains("height(56.dp)"))
+        assertTrue(dateField.contains("height(60.dp)"))
+        assertFalse(dateField.contains("height(56.dp)"))
         assertFalse(dateField.contains("height(48.dp)"))
     }
 
@@ -329,16 +336,21 @@ class V1014ItemsTest {
 
     // --------------------------------------- item 4: drawer header version ---
 
+    // v1.0.15: SUPERSEDED — the lime corner version is gone; the
+    // version sits inline after the title in grey (sample
+    // v1015-drawer-version-sample.png), still from BuildConfig.
     @Test
-    fun `drawer header shows BuildConfig version in lime at top-right`() {
+    fun `drawer header shows BuildConfig version inline in grey after the title`() {
         val source = mainActivitySource()
         val drawer = functionSource(
             source,
             "private fun DrawerContent(",
             "private fun ServersScreen(",
         )
-        assertTrue(drawer.contains("\"v\" + BuildConfig.VERSION_NAME"))
-        assertTrue(drawer.contains("KhpColors.Lime"))
+        assertTrue(drawer.contains("\"(v\" + BuildConfig.VERSION_NAME + \")\""))
+        assertTrue(drawer.contains("KhpColors.OnSurfaceMuted"))
+        // The old lime corner version ("v" + version, top-right) is gone.
+        assertFalse(drawer.contains("\"v\" + BuildConfig.VERSION_NAME"))
         // Never a hardcoded version string in the header.
         assertFalse(drawer.contains("\"v1.0."))
     }

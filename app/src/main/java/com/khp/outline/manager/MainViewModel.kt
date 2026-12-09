@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -138,6 +139,27 @@ fun manualUpdateCheckAction(result: UpdateCheckResult): ManualUpdateAction = whe
     UpdateCheckResult.Failed -> ManualUpdateAction.ShowToast(R.string.update_check_failed)
 }
 
+/** v1.0.15 (item 8): last-selected server id, in SharedPreferences "khp_prefs". */
+const val PREFS_LAST_SELECTED_SERVER_ID = "last_selected_server_id"
+
+/** v1.0.15 (item 13): last successful backup-send time, in "khp_prefs". */
+const val PREFS_LAST_BACKUP_SENT_AT_MS = "last_backup_sent_at_ms"
+
+/**
+ * v1.0.15 (item 8): restore the last-selected server ONLY if that
+ * server still exists — a deleted server's id is forgotten (null), so
+ * the app opens on All servers instead of a dead id. Pure, unit-tested.
+ */
+fun restoreSelectedServerId(storedId: String?, serverIds: Collection<String>): String? =
+    if (storedId != null && serverIds.contains(storedId)) storedId else null
+
+/**
+ * v1.0.15 (item 13): 0 / absent in prefs means "never sent". Any
+ * stored value <= 0 is treated the same. Pure, unit-tested.
+ */
+fun lastBackupSentAtFromStored(storedMs: Long): Long? =
+    if (storedMs > 0L) storedMs else null
+
 /** v1.0.9: GB is provided for Add key — a preset is selected (its GB
  *  counts) or a Custom GB over 0 was typed. Name-only + no GB must not
  *  create a key. */
@@ -207,6 +229,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _selectedServerId = MutableStateFlow<String?>(null)
     val selectedServerId: StateFlow<String?> = _selectedServerId.asStateFlow()
 
+    /**
+     * v1.0.15 (item 13): when the last backup was successfully SENT
+     * (backupNow / the daily worker path through [backupNow] only —
+     * a failed send never stamps it). Null = never sent. Persisted in
+     * SharedPreferences "khp_prefs" under
+     * [PREFS_LAST_BACKUP_SENT_AT_MS]; restored in [init].
+     */
+    private val _lastBackupSentAt = MutableStateFlow<Long?>(null)
+    val lastBackupSentAt: StateFlow<Long?> = _lastBackupSentAt.asStateFlow()
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -229,6 +261,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** v1.0.3: whether the last refresh of the selected server reached it. */
     private val _serverReachable = MutableStateFlow<Boolean?>(null)
     val serverReachable: StateFlow<Boolean?> = _serverReachable.asStateFlow()
+
+    /** v1.0.15 (item 11): reachability per server id — the single
+     *  [serverReachable] above is the selected server only, but the
+     *  All-servers list needs a dot per server. Updated by
+     *  [refreshServer] / [refreshAll]; a server never checked yet is
+     *  absent from the map and shows a grey dot. */
+    private val _serverReachableById = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val serverReachableById: StateFlow<Map<String, Boolean>> = _serverReachableById.asStateFlow()
 
     /** v1.0.3: user-editable key presets (1M/2M/3M defaults). */
     private val _presets = MutableStateFlow(KeyPresets.load(app))
@@ -344,6 +384,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var keysJob: kotlinx.coroutines.Job? = null
 
     init {
+        // v1.0.15 (item 13): restore the last backup-send time (0/absent
+        // = never sent).
+        val prefs = app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+        _lastBackupSentAt.value =
+            lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_BACKUP_SENT_AT_MS, 0L))
+        // v1.0.15 (item 8): restore the last-selected server — but only
+        // once the server list has loaded, and only if that server
+        // still exists; an unknown id leaves All servers (null). The
+        // first non-empty list is enough: a later server delete is
+        // handled by deleteServer clearing the selection.
+        viewModelScope.launch {
+            val storedId = prefs.getString(PREFS_LAST_SELECTED_SERVER_ID, null)
+            if (storedId != null) {
+                val serverIds = servers.first { it.isNotEmpty() }.map { it.id }
+                if (_selectedServerId.value == null) {
+                    _selectedServerId.value = restoreSelectedServerId(storedId, serverIds)
+                }
+            }
+        }
         viewModelScope.launch {
             _selectedServerId.collect { serverId ->
                 keysJob?.cancel()
@@ -387,6 +446,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectServer(serverId: String?) {
         _selectedServerId.value = serverId
+        // v1.0.15 (item 8): remember the last server so the app
+        // re-opens on its key list; null (All servers) clears it.
+        getApplication<Application>().getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+            .edit().apply {
+                if (serverId == null) remove(PREFS_LAST_SELECTED_SERVER_ID)
+                else putString(PREFS_LAST_SELECTED_SERVER_ID, serverId)
+            }.apply()
         _searchQuery.value = ""
         _lastCreatedKeyId.value = null
         _serverReachable.value = null
@@ -411,6 +477,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val result = repo.refreshServer(serverId)
             _isRefreshing.value = false
             _serverReachable.value = result.isSuccess
+            _serverReachableById.value = _serverReachableById.value + (serverId to result.isSuccess)
             if (result.isFailure) {
                 _toast.emit(ToastMsg(R.string.error_refresh))
             }
@@ -421,7 +488,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshAll() {
         viewModelScope.launch {
             _isRefreshing.value = true
-            val failed = repo.refreshAll()
+            // v1.0.15 (item 11): refresh server-by-server (not
+            // repo.refreshAll()) so each server's reachability lands
+            // in the per-server map for the All-servers dots. Same
+            // per-server refresh the repo does, same failure count.
+            var failed = 0
+            val reached = mutableMapOf<String, Boolean>()
+            for (server in servers.value) {
+                val ok = repo.refreshServer(server.id).isSuccess
+                reached[server.id] = ok
+                if (!ok) failed++
+            }
+            _serverReachableById.value = reached
             _isRefreshing.value = false
             if (failed > 0) _toast.emit(ToastMsg(R.string.error_refresh))
             checkUsageAlerts()
@@ -1002,6 +1080,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 0
             }
             if (sentServers > 0) {
+                // v1.0.15 (item 13): a successful send stamps the time —
+                // a failed send (0 servers) never does.
+                val now = System.currentTimeMillis()
+                _lastBackupSentAt.value = now
+                app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+                    .edit().putLong(PREFS_LAST_BACKUP_SENT_AT_MS, now).apply()
                 _toast.emit(ToastMsg(R.string.auto_backup_sent, listOf(sentServers)))
             } else {
                 _toast.emit(ToastMsg(R.string.auto_backup_failed))

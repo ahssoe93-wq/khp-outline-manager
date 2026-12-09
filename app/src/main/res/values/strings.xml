@@ -292,4 +292,14 @@
     <string name="disabled_badge">Disabled</string>
     <string name="key_state_on">ON</string>
     <string name="key_state_off">OFF</string>
+    <!-- v1.0.15 -->
+    <string name="off_badge">OFF</string>
+    <string name="renew_key">Renew</string>
+    <string name="backup_last_sent">Last sent: %1$s</string>
+    <string name="backup_never_sent">Never sent yet</string>
+    <string name="duplicate_key_warning">A key named \"%1$s\" already exists on this server. Create anyway?</string>
+    <string name="add_preset">+ Add preset</string>
+    <string name="server_stats">Active: %1$d keys   Expired: %2$d keys   Usage: %3$s</string>
+    <string name="remove_bot_hint">Tap − to remove that bot. The last one stays.</string>
+    <string name="create_anyway">Create anyway</string>
 </resources>

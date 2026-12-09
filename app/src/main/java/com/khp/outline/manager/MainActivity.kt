@@ -19,10 +19,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -82,6 +85,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -108,10 +114,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +128,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -141,13 +150,15 @@ import com.khp.outline.manager.domain.MoveKey
 import com.khp.outline.manager.domain.PinLock
 import com.khp.outline.manager.domain.SaleRow
 import com.khp.outline.manager.domain.SalesTotals
+import com.khp.outline.manager.domain.ServerStats
 import com.khp.outline.manager.domain.SsLink
+import com.khp.outline.manager.domain.computeServerStats
+import com.khp.outline.manager.domain.isDuplicateKeyName
 import com.khp.outline.manager.domain.BigDialogHeader
 import com.khp.outline.manager.domain.UnpaidCreditKey
 import com.khp.outline.manager.domain.bigDialogHeader
 import com.khp.outline.manager.domain.creditSaleRows
 import com.khp.outline.manager.domain.groupUnpaidCredit
-import com.khp.outline.manager.domain.plainKeyName
 import com.khp.outline.manager.domain.summarizeCredit
 import com.khp.outline.manager.domain.totalsHeaderText
 import com.khp.outline.manager.domain.UsageAlertReason
@@ -157,7 +168,6 @@ import com.khp.outline.manager.domain.dayStartMs
 import com.khp.outline.manager.domain.daysBetween
 import com.khp.outline.manager.domain.formatDayLabel
 import com.khp.outline.manager.domain.formatMonthLabel
-import com.khp.outline.manager.domain.isToday
 import com.khp.outline.manager.domain.lastValidDayMs
 import com.khp.outline.manager.domain.saleRows
 import com.khp.outline.manager.domain.salesForDay
@@ -429,6 +439,15 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     // v1.0.13: enable/disable from the key menu — flips the key on/off
     // (server limit 0 / restore remembered limit) with a toast.
     val onToggleKey: (KeyRow) -> Unit = { row -> vm.toggleKeyDisabled(row) }
+    // v1.0.15: Renew opens the SAME Edit dialog — its "Renewal plan"
+    // section is the existing renewal flow: pick a preset, Create
+    // extends in place (from the old expiry if still future, else
+    // from today), fresh GB limit each renewal, GB never adds, and it
+    // counts as a sale. Same password/link, longer expiry.
+    val onRenewKey: (KeyRow) -> Unit = { row -> onEditKey(row) }
+    // v1.0.15: Share sends the tagged link straight to Telegram (or
+    // any app) through the Android share sheet — no copy-paste.
+    val onShareKey: (KeyRow) -> Unit = { row -> shareKeyLink(context, row) }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -482,6 +501,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 unpaidCredits = unpaidCredits,
                 onMarkPaid = { serverId, keyId -> vm.markKeyPaid(serverId, keyId) },
                 onBack = { showUnpaidCredit = false },
+                serverNames = servers.associate { it.id to it.displayName.ifBlank { it.serverName } },
+                presets = presets,
             )
             selectedServerId == null -> ServersScreen(
                 vm = vm,
@@ -494,6 +515,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onQrKey = onQrKey,
                 onChangeServer = onChangeServer,
                 onToggleKey = onToggleKey,
+                onRenewKey = onRenewKey,
+                onShareKey = onShareKey,
             )
             else -> {
                 val serverId = selectedServerId!!
@@ -511,6 +534,8 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                     onQrKey = onQrKey,
                     onChangeServer = onChangeServer,
                     onToggleKey = onToggleKey,
+                    onRenewKey = onRenewKey,
+                    onShareKey = onShareKey,
                     onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(serverId, count) },
                     onShowUpdate = { release -> dialog = Dialog.UpdateAvailable(release) },
                 )
@@ -739,10 +764,10 @@ private fun DrawerContent(
         )
     }
     ModalDrawerSheet(drawerContainerColor = KhpColors.Background) {
-        // v1.0.14: version at the top-right of the drawer header
-        // (sample v1014-about-drawer-sample.png) — BuildConfig, never
-        // hardcoded, so it updates itself every release. Small, quiet:
-        // lime 13sp beside the 20sp app name.
+        // v1.0.15: version inline after the title, grey only — the
+        // green corner version is gone (sample
+        // v1015-drawer-version-sample.png). BuildConfig, never
+        // hardcoded, so it updates itself every release.
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -753,13 +778,12 @@ private fun DrawerContent(
                 fontSize = 20.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
+            Spacer(Modifier.width(6.dp))
             Text(
-                text = "v" + BuildConfig.VERSION_NAME,
-                color = KhpColors.Lime,
+                text = "(v" + BuildConfig.VERSION_NAME + ")",
+                color = KhpColors.OnSurfaceMuted,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
             )
         }
         LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
@@ -916,11 +940,15 @@ private fun ServersScreen(
     onQrKey: (KeyRow) -> Unit,
     onChangeServer: (KeyRow) -> Unit,
     onToggleKey: (KeyRow) -> Unit,
+    onRenewKey: (KeyRow) -> Unit,
+    onShareKey: (KeyRow) -> Unit,
 ) {
     val servers by vm.servers.collectAsState()
     val allKeys by vm.allKeys.collectAsState()
     val alerts by vm.usageAlerts.collectAsState()
     val isRefreshing by vm.isRefreshing.collectAsState()
+    // v1.0.15 (item 11): per-server reachability for the card dots.
+    val reachableById by vm.serverReachableById.collectAsState()
     val query by vm.searchQuery.collectAsState()
     var searchResults by remember { mutableStateOf<List<KeyRow>>(emptyList()) }
     // v1.0.13: the search list shares the always-visible circles, so it
@@ -1045,6 +1073,8 @@ private fun ServersScreen(
                                 onEdit = { onEditKey(row) },
                                 onDelete = { onDeleteKey(row) },
                                 onChangeServer = { onChangeServer(row) },
+                                onRenew = { onRenewKey(row) },
+                                onShare = { onShareKey(row) },
                                 isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                                 isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                                 alerts = alertsByKey[row.serverId + "/" + row.keyId]
@@ -1059,11 +1089,10 @@ private fun ServersScreen(
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(servers, key = { it.id }) { server ->
                         val keys = allKeys.filter { it.serverId == server.id }
-                        val total = keys.sumOf { it.trafficBytes ?: 0L }
                         ServerCard(
                             server = server,
-                            keyCount = keys.size,
-                            totalTraffic = total,
+                            stats = computeServerStats(keys),
+                            reachable = reachableById[server.id],
                             onClick = { onOpenServer(server.id) },
                         )
                     }
@@ -1096,21 +1125,56 @@ private fun ServersScreen(
 }
 
 @Composable
-private fun ServerCard(server: ServerEntity, keyCount: Int, totalTraffic: Long, onClick: () -> Unit) {
+private fun ServerCard(server: ServerEntity, stats: ServerStats, reachable: Boolean?, onClick: () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
     ) {
         Column(Modifier.padding(16.dp)) {
-            Text(
-                text = server.displayName.ifBlank { server.serverName },
-                fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
+            // v1.0.15: green dot before the name = online, grey =
+            // offline or never checked (sample
+            // v1015-server-stats-sample.png).
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier.size(12.dp).background(
+                        if (reachable == true) KhpColors.Lime else KhpColors.OnSurfaceMuted,
+                        CircleShape,
+                    ),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = server.displayName.ifBlank { server.serverName },
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Spacer(Modifier.height(4.dp))
+            // v1.0.15: live stats on the second line — Active /
+            // Expired / Usage (sample v1015-server-stats-sample.png).
+            // Expired means the date ended OR the GB is used up
+            // ([computeServerStats]). Labels grey, values white bold.
+            // The old "N keys • total" line is gone — the stats line
+            // carries the same facts (total = active + expired). The
+            // words and gaps mirror R.string.server_stats exactly.
             Text(
-                text = pluralStringResource(R.plurals.keys_count, keyCount, keyCount) + "  •  " + UsageFormat.formatBytes(totalTraffic),
-                color = KhpColors.OnSurfaceMuted,
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Active: ") }
+                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
+                        append("${stats.active} keys")
+                    }
+                    append("   ")
+                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Expired: ") }
+                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
+                        append("${stats.expired} keys")
+                    }
+                    append("   ")
+                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Usage: ") }
+                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
+                        append(UsageFormat.formatBytes(stats.totalTrafficBytes))
+                    }
+                },
+                fontSize = 14.sp,
             )
             if (!server.shareDomain.isNullOrBlank()) {
                 Text(text = server.shareDomain!!, color = KhpColors.Lime, fontSize = 13.sp)
@@ -1198,85 +1262,104 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Spacer(Modifier.height(4.dp))
-            // Monthly total card.
+            // v1.0.15: a thin little table (sample
+            // v1015-daily-sales-sample.png) — one line per row, the
+            // monthly totals in the SAME columns as the day rows so
+            // keys / months / amount align top to bottom. The
+            // monthly title is "TOTAL OF DECEMBER 2026". Each day
+            // row opens its detail on tap, with a small white
+            // chevron at the right. TOTAL row values stay neon
+            // green; day-row values are white. The lime "Today"
+            // badge is GONE (the sample has none). Numbers are
+            // computed live — never hardcoded.
             Card(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
             ) {
-                Column(Modifier.padding(16.dp)) {
-                    Text(
-                        text = formatMonthLabel(monthYear, monthZeroBased),
-                        fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    val term = monthTotals.termText()
-                    Text(
-                        text = buildAnnotatedString {
-                            // v1.0.14: values neon green (keys + term +
-                            // amount) with wide gaps — the same treatment
-                            // as the dialog headers; the month title
-                            // above stays white.
-                            withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
-                                append(monthTotals.keysText())
-                                if (term.isNotEmpty()) append("  $term")
-                                append("  ")
-                                append(monthTotals.amountText())
-                            }
-                        },
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-            if (days.isEmpty()) {
-                EmptyState(R.string.no_sales_yet, null)
-            } else {
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
-                    items(days, key = { it }) { day ->
-                        val daySales = salesForDay(allSales, day)
-                        val totals = summarizeSales(daySales)
-                        val term = totals.termText()
-                        Card(
-                            modifier = Modifier.fillMaxWidth().clickable { detailDay = day },
-                            colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = formatDayLabel(day),
-                                        fontSize = 16.sp, fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (isToday(day, now)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .background(KhpColors.Lime, RoundedCornerShape(12.dp))
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.today_badge),
-                                                fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                                color = Color.Black,
-                                            )
-                                        }
-                                        Spacer(Modifier.width(8.dp))
-                                    }
-                                    Text("›", color = KhpColors.OnSurfaceMuted, fontSize = 18.sp)
-                                }
-                                Spacer(Modifier.height(4.dp))
+                    item {
+                        Text(
+                            text = "TOTAL OF " + formatMonthLabel(monthYear, monthZeroBased).uppercase(Locale.ROOT),
+                            fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        // The monthly totals row — same columns as the
+                        // day rows below, values neon green. The
+                        // 20dp spacer lines up with the day chevron.
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Spacer(Modifier.weight(140f))
+                            Text(
+                                text = monthTotals.keysText(),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = KhpColors.Lime,
+                                modifier = Modifier.weight(68f),
+                            )
+                            Text(
+                                text = monthTotals.termText(),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = KhpColors.Lime,
+                                modifier = Modifier.weight(60f),
+                            )
+                            Text(
+                                text = monthTotals.amountText(),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = KhpColors.Lime,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.weight(76f),
+                            )
+                            Spacer(Modifier.width(20.dp))
+                        }
+                        HorizontalDivider(
+                            color = KhpColors.SurfaceHigh,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
+                    if (days.isEmpty()) {
+                        item {
+                            Text(
+                                text = stringResource(R.string.no_sales_yet),
+                                color = KhpColors.OnSurfaceMuted, fontSize = 14.sp,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                        }
+                    } else {
+                        items(days, key = { it }) { day ->
+                            val daySales = salesForDay(allSales, day)
+                            val totals = summarizeSales(daySales)
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .padding(vertical = 6.dp)
+                                    .clickable { detailDay = day },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = buildAnnotatedString {
-                                        append(totals.keysText())
-                                        if (term.isNotEmpty()) append(" $term")
-                                        append(" ")
-                                        withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
-                                            append(totals.amountText())
-                                        }
-                                    },
-                                    color = KhpColors.OnSurfaceMuted,
+                                    text = formatDayLabel(day),
+                                    fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(140f),
+                                )
+                                Text(
+                                    text = totals.keysText(),
                                     fontSize = 14.sp,
+                                    modifier = Modifier.weight(68f),
+                                )
+                                Text(
+                                    text = totals.termText(),
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(60f),
+                                )
+                                Text(
+                                    text = totals.amountText(),
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(76f),
+                                )
+                                Text(
+                                    text = ">",
+                                    fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.width(20.dp),
+                                    textAlign = TextAlign.End,
                                 )
                             }
                         }
@@ -1406,6 +1489,11 @@ private fun UnpaidCreditScreen(
     unpaidCredits: List<UnpaidCreditKey>,
     onMarkPaid: (String, String) -> Unit,
     onBack: () -> Unit,
+    // v1.0.15: server display names for the "( SG-FREE)" second line
+    // (UnpaidCreditKey carries only the server id) + presets for the
+    // term derivation in creditSaleRows.
+    serverNames: Map<String, String> = emptyMap(),
+    presets: List<KeyPreset> = emptyList(),
 ) {
     val creditGroups = remember(unpaidCredits) { groupUnpaidCredit(unpaidCredits) }
     Scaffold(
@@ -1435,39 +1523,18 @@ private fun UnpaidCreditScreen(
                             text = group.dayStartMs?.let { formatDayLabel(it) }
                                 ?: stringResource(R.string.unknown_date),
                             fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                            color = KhpColors.OnSurfaceMuted,
+                            // v1.0.15: date group headers are neon green,
+                            // like the Sales screen's month title.
+                            color = KhpColors.Lime,
                         )
                     }
-                    items(group.keys, key = { it.serverId + "/" + it.keyId }) { key ->
-                        // v1.0.12: the name NEVER truncates — it takes its
-                        // own line at full width and wraps; price + Paid
-                        // sit on the line below.
-                        Column(modifier = Modifier.padding(vertical = 3.dp)) {
-                            Text(
-                                text = plainKeyName(key.name),
-                                fontSize = 14.sp, softWrap = true,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                            ) {
-                                Text(
-                                    text = if (key.priceKs != null) "${key.priceKs} ks" else "",
-                                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Button(
-                                    onClick = { onMarkPaid(key.serverId, key.keyId) },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = KhpColors.Lime, contentColor = Color.Black,
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(28.dp),
-                                ) {
-                                    Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                }
-                            }
-                        }
+                    val rows = creditSaleRows(group.keys, presets)
+                    items(rows, key = { it.serverId + "/" + it.keyId }) { row ->
+                        CreditRowAligned(
+                            row = row,
+                            serverName = serverNames[row.serverId] ?: row.serverId,
+                            onMarkPaid = { onMarkPaid(row.serverId, row.keyId) },
+                        )
                     }
                     item { Spacer(Modifier.height(8.dp)) }
                 }
@@ -1494,6 +1561,8 @@ private fun KeysScreen(
     onQrKey: (KeyRow) -> Unit,
     onChangeServer: (KeyRow) -> Unit,
     onToggleKey: (KeyRow) -> Unit,
+    onRenewKey: (KeyRow) -> Unit,
+    onShareKey: (KeyRow) -> Unit,
     onDeleteExpired: (Int) -> Unit,
     /** v1.0.13: open the update dialog for the banner's Update button. */
     onShowUpdate: (AppUpdate.ReleaseInfo) -> Unit,
@@ -1735,6 +1804,44 @@ private fun KeysScreen(
                 )
             }
             Spacer(Modifier.height(8.dp))
+            // v1.0.15: pinned-server tabs (sample
+            // v1015-servertabs-full-sample.png) — one tap switches the
+            // whole key list to that server, no drawer needed. ONLY
+            // pinned servers (he mostly pins 3, often 4); 2+ to show;
+            // the row scrolls sideways when more are pinned. Unpinned
+            // servers stay in the drawer under All servers. Selected
+            // box is lime with black text, others dark with grey text.
+            val pinnedServers = remember(servers) {
+                servers.filter { it.pinned }.sortedBy { it.displayName.lowercase() }
+            }
+            if (pinnedServers.size >= 2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    pinnedServers.forEach { pinned ->
+                        val selected = pinned.id == serverId
+                        Box(
+                            modifier = Modifier
+                                .background(
+                                    if (selected) KhpColors.Lime else KhpColors.Surface,
+                                    RoundedCornerShape(12.dp),
+                                )
+                                .clickable { vm.selectServer(pinned.id) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = pinned.displayName.ifBlank { pinned.serverName },
+                                fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                                color = if (selected) Color.Black else KhpColors.OnSurfaceMuted,
+                                maxLines = 1, softWrap = false,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             // v1.0.5: slim search field (plain Row + BasicTextField — the
             // Material3 OutlinedTextField clipped its text at 44dp).
             SlimSearchField(query = query, onQueryChange = { vm.setSearch(it) })
@@ -1839,6 +1946,8 @@ private fun KeysScreen(
                             onEdit = { onEditKey(row) },
                             onDelete = { onDeleteKey(row) },
                             onChangeServer = { onChangeServer(row) },
+                            onRenew = { onRenewKey(row) },
+                            onShare = { onShareKey(row) },
                             isTelegram = entityById[row.serverId + "/" + row.keyId]?.isTelegram ?: false,
                             isViber = entityById[row.serverId + "/" + row.keyId]?.isViber ?: false,
                             alerts = alertsByKey[row.serverId + "/" + row.keyId]
@@ -2087,6 +2196,78 @@ private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = n
     }
 }
 
+/** v1.0.15: one credit row — TWO lines (sample
+ *  v1015-credit-sample.png). Line 1 is the Sales-style aligned row
+ *  (number, name, created time, term, price). The number sits in its
+ *  own 24dp column so the name starts at one fixed x; the time /
+ *  term / price columns use the SAME weights as [SaleRowAligned]
+ *  (76 / 52 / 96 of the same 342 total), so they line up with Sales.
+ *  Keys with no created time simply have an empty time column.
+ *  Line 2 has the server under the name and the Paid pill at the
+ *  right. The server is in parentheses, e.g. "( SG-FREE)".
+ *  CRITICAL alignment: the front/left edge of the name's first letter
+ *  and the front of "(" must line up exactly — in the sample the "("
+ *  ink sat 1px right of the name ink at the same origin, so the server
+ *  text is shifted 1px left (IntOffset(-1, 0) = one physical pixel).
+ *  Rows are ALL white like Sales, including the server line. */
+@Composable
+private fun CreditRowAligned(
+    row: SaleRow,
+    serverName: String,
+    onMarkPaid: () -> Unit,
+) {
+    Column(modifier = Modifier.padding(vertical = 3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "${row.number}.",
+                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.width(24.dp),
+            )
+            Text(
+                text = row.name,
+                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(94f),
+            )
+            Text(
+                text = row.createdTimeText, fontSize = 13.sp,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.weight(76f),
+            )
+            Text(
+                text = row.termText, fontSize = 13.sp,
+                maxLines = 1, softWrap = false, textAlign = TextAlign.End,
+                modifier = Modifier.weight(52f),
+            )
+            Text(
+                text = if (row.priceKs != null) "${row.priceKs}ks" else "",
+                fontSize = 13.sp,
+                maxLines = 1, softWrap = false, textAlign = TextAlign.End,
+                modifier = Modifier.weight(96f),
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.width(24.dp))
+            Text(
+                text = "( $serverName)",
+                fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).offset { IntOffset(-1, 0) },
+            )
+            Button(
+                onClick = onMarkPaid,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = KhpColors.Lime, contentColor = Color.Black,
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                modifier = Modifier.height(28.dp),
+            ) {
+                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
 /**
  * v1.0.10: tap Sales -> per-key rows in CREATION order, numbered from 1,
  * in the approved sample layout (v109-sales-big-sample.png): nearly
@@ -2265,7 +2446,7 @@ private fun CreditDetailDialog(
  *
  * v1.0.8: a lime 'Moved from SG' pill sits after the TG/VB pills when
  * the key was moved from another server. */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun KeyRowCard(
     row: KeyRow,
@@ -2289,6 +2470,10 @@ private fun KeyRowCard(
     // flips the key on/off (server limit 0 / restore remembered limit).
     onSelectKey: () -> Unit = {},
     onToggleDisabled: () -> Unit = {},
+    // v1.0.15: Renew (opens the Edit dialog's renewal section) and
+    // Share (straight to Telegram via the share sheet).
+    onRenew: () -> Unit = {},
+    onShare: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // v1.0.7: display name carries the expiry tag.
@@ -2298,6 +2483,51 @@ private fun KeyRowCard(
     // v1.0.13: tapping the circle selects; the inner clickable consumes
     // the tap, so the card's own onClick (menu / toggle) does not fire.
     val onCircleClick: () -> Unit = { if (selectionMode) onToggleSelect() else onSelectKey() }
+    // v1.0.15: swipe right = copy the key link, swipe left = open the
+    // menu. The box NEVER dismisses (confirmValueChange always returns
+    // false) — the card snaps back after the action fires. Disabled in
+    // selection mode so a swipe can't copy by accident.
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (selectionMode) {
+                false
+            } else {
+                when (value) {
+                    SwipeToDismissBoxValue.StartToEnd -> { onCopy(); false }
+                    SwipeToDismissBoxValue.EndToStart -> { menuOpen = true; false }
+                    SwipeToDismissBoxValue.Settled -> false
+                }
+            }
+        },
+    )
+    SwipeToDismissBox(
+        state = dismissState,
+        modifier = Modifier.fillMaxWidth(),
+        enableDismissFromStartToEnd = !selectionMode,
+        enableDismissFromEndToStart = !selectionMode,
+        backgroundContent = {
+            val direction = dismissState.dismissDirection
+            if (direction != SwipeToDismissBoxValue.Settled) {
+                val isCopy = direction == SwipeToDismissBoxValue.StartToEnd
+                Box(
+                    modifier = Modifier.fillMaxSize()
+                        .background(
+                            if (isCopy) KhpColors.Lime else KhpColors.SurfaceHigh,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = if (isCopy) Alignment.CenterStart else Alignment.CenterEnd,
+                ) {
+                    if (isCopy) {
+                        Text(
+                            text = stringResource(R.string.copy_key),
+                            color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        )
+                    }
+                }
+            }
+        },
+    ) {
     Card(
         modifier = Modifier.fillMaxWidth().combinedClickable(
             onClick = { if (selectionMode) onToggleSelect() else menuOpen = true },
@@ -2335,15 +2565,35 @@ private fun KeyRowCard(
             // slots. The name takes the remaining width and ellipsizes.
             // The slot order itself is the pure [keyCardPills] helper.
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = displayName,
-                    fontSize = 16.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    // v1.0.13: a disabled key's name is grey, like its
-                    // usage line already is.
-                    color = if (row.isDisabled) KhpColors.OnSurfaceMuted else KhpColors.OnBackground,
-                    modifier = Modifier.weight(1f),
-                )
+                // v1.0.15: badged keys get MAXIMUM name space (Option A,
+                // sample v1015-badged-name-sample.png) — the name
+                // auto-shrinks just enough (16sp down to 12sp) to fit
+                // on ONE line with the pills, so the full name + date
+                // shows; the card height stays uniform. The name gets
+                // whatever width is left after the pills (weight 1f),
+                // measured with TextMeasurer — no guessing.
+                val nameMeasurer = rememberTextMeasurer()
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                    val density = LocalDensity.current
+                    val availablePx = with(density) { maxWidth.toPx() }
+                    val nameSize = remember(displayName, availablePx) {
+                        listOf(16, 15, 14, 13, 12).firstOrNull { size ->
+                            nameMeasurer.measure(
+                                displayName,
+                                TextStyle(fontSize = size.sp, fontWeight = FontWeight.Bold),
+                            ).size.width <= availablePx
+                        }?.sp ?: 12.sp
+                    }
+                    Text(
+                        text = displayName,
+                        fontSize = nameSize, fontWeight = FontWeight.Bold,
+                        maxLines = 1, softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        // v1.0.13: a disabled key's name is grey, like its
+                        // usage line already is.
+                        color = if (row.isDisabled) KhpColors.OnSurfaceMuted else KhpColors.OnBackground,
+                    )
+                }
                 val isUnpaidCredit = row.isCredit && row.paidAtEpochMs == null
                 val pills = remember(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled) {
                     keyCardPills(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled)
@@ -2401,28 +2651,18 @@ private fun KeyRowCard(
                     used * 10 >= limit * 9 -> KhpColors.Amber
                     else -> KhpColors.Lime
                 }
-                // v1.0.11: 16dp status dot at the bar's right end — green =
-                // used since the last refresh, grey = not used. This is a
-                // real composable, NOT the progress indicator's stop
-                // indicator (drawStopIndicator = {}). The bar colour
-                // stays its own signal (lime < 90%, amber >= 90%, red
-                // over limit).
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier.weight(1f),
-                        color = barColor,
-                        trackColor = KhpColors.SurfaceHigh,
-                        drawStopIndicator = {},
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier.size(16.dp).background(
-                            if (row.recentlyUsed) KhpColors.Lime else KhpColors.OnSurfaceMuted,
-                            CircleShape,
-                        ),
-                    )
-                }
+                // v1.0.15: NO status dot here anymore (user decision —
+                // it could never be accurate, so it is removed, not
+                // fixed; sample v1015-nodot-sample.png). Plain usage
+                // bar only; the bar colour stays its own signal
+                // (lime < 90%, amber >= 90%, red over limit).
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = barColor,
+                    trackColor = KhpColors.SurfaceHigh,
+                    drawStopIndicator = {},
+                )
             }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2497,14 +2737,17 @@ private fun KeyRowCard(
             Column(Modifier.weight(1f)) { cardBody() }
         }
     }
+    }
     if (menuOpen) {
         KeyMenuDialog(
             displayName = displayName,
             isDisabled = row.isDisabled,
             onDismiss = { menuOpen = false },
             onCopy = { menuOpen = false; onCopy() },
+            onShare = { menuOpen = false; onShare() },
             onQr = { menuOpen = false; onQr() },
             onEdit = { menuOpen = false; onEdit() },
+            onRenew = { menuOpen = false; onRenew() },
             onChangeServer = { menuOpen = false; onChangeServer() },
             onToggleDisabled = { onToggleDisabled() },
             onDelete = { menuOpen = false; onDelete() },
@@ -2577,17 +2820,20 @@ private fun CreditBadge() {
  * Grey, NEVER red: red already means Delete/error in this app, so a
  * red OFF pill would read as a problem (Option B, not chosen).
  * Fixed grey in both themes, like the sample.
+ * v1.0.15: RED "OFF" pill (sample v1015-off-pill-sample.png) — the
+ * user wants the disabled state to read at a glance. The menu ON/OFF
+ * switch stays exactly as built in v1.0.14.
  */
 @Composable
 private fun DisabledBadge() {
     Box(
         modifier = Modifier
-            .background(Color(0xFF4A504A), RoundedCornerShape(4.dp))
+            .background(KhpColors.Red, RoundedCornerShape(4.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
-            text = stringResource(R.string.disabled_badge),
-            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD7DCD7),
+            text = stringResource(R.string.off_badge),
+            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White,
         )
     }
 }
@@ -2619,6 +2865,9 @@ private fun KeyMenuDialog(
     onDelete: () -> Unit,
     isDisabled: Boolean = false,
     onToggleDisabled: () -> Unit = {},
+    // v1.0.15: Renew (after Edit Key) and Share (after Copy Key).
+    onRenew: () -> Unit = {},
+    onShare: () -> Unit = {},
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -2638,8 +2887,10 @@ private fun KeyMenuDialog(
                 )
                 HorizontalDivider(color = KhpColors.SurfaceHigh, modifier = Modifier.padding(vertical = 12.dp))
                 MenuRow(text = stringResource(R.string.copy_key), textColor = KhpColors.OnBackground, onClick = onCopy)
+                MenuRow(text = stringResource(R.string.share), textColor = KhpColors.OnBackground, onClick = onShare)
                 MenuRow(text = stringResource(R.string.qr_code_label), textColor = KhpColors.OnBackground, onClick = onQr)
                 MenuRow(text = stringResource(R.string.edit_key_label), textColor = KhpColors.OnBackground, onClick = onEdit)
+                MenuRow(text = stringResource(R.string.renew_key), textColor = KhpColors.OnBackground, onClick = onRenew)
                 MenuRow(text = stringResource(R.string.change_server_label), textColor = KhpColors.OnBackground, onClick = onChangeServer)
                 // v1.0.14: ON/OFF switch row — replaces the v1.0.13
                 // 'Disable key' / 'Enable key' text row. The whole row
@@ -2965,6 +3216,9 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val context = LocalContext.current
     val presets by vm.presets.collectAsState()
+    // v1.0.15 (item 12): the selected server's existing key names,
+    // for the duplicate-name warning in create().
+    val existingKeys by vm.keysForSelected.collectAsState()
     var name by remember { mutableStateOf("") }
     var selectedPreset by remember { mutableStateOf<KeyPreset?>(null) }
     var isCredit by remember { mutableStateOf(false) }
@@ -2977,6 +3231,10 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
     var gbFocused by remember { mutableStateOf(false) }
     var priceFocused by remember { mutableStateOf(false) }
     var errorRes by remember { mutableStateOf<Int?>(null) }
+    // v1.0.15 (item 12): the duplicate warning's state — confirmed
+    // once, the re-run creates past the warning.
+    var showDuplicateConfirm by remember { mutableStateOf(false) }
+    var duplicateConfirmed by remember { mutableStateOf(false) }
 
     val customActive = customGb.isNotBlank() || customDateMs != null ||
         customPrice.isNotBlank() || gbFocused || priceFocused
@@ -2987,6 +3245,20 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         if (name.isBlank()) { errorRes = R.string.error_name_required; return }
         // v1.0.9: GB is required — a preset (its GB counts) or a Custom GB.
         if (!hasGbForCreate(selectedPreset, customGb)) { errorRes = R.string.enter_gb; return }
+        // Custom GB / price parse first — the preset path ignores the
+        // custom fields (disabled while a preset is selected), so only
+        // validate them when no preset is chosen.
+        val gb = if (selectedPreset == null) customGb.trim().let { if (it.isEmpty()) null else it.toLongOrNull() } else null
+        if (selectedPreset == null && customGb.isNotBlank() && gb == null) { errorRes = R.string.invalid_gb; return }
+        val price = if (selectedPreset == null) customPrice.trim().let { if (it.isEmpty()) null else it.toLongOrNull() } else null
+        if (selectedPreset == null && customPrice.isNotBlank() && price == null) { errorRes = R.string.invalid_price; return }
+        // v1.0.15 (item 12): warn when the name already exists on this
+        // server — plain names, case-insensitive. "Create anyway"
+        // re-runs create() past the warning; Cancel keeps the dialog.
+        if (!duplicateConfirmed && isDuplicateKeyName(name.trim(), existingKeys.map { it.displayName })) {
+            showDuplicateConfirm = true
+            return
+        }
         val onCreated: (KeyRow?) -> Unit = { row ->
             if (row != null) {
                 copyText(
@@ -3005,10 +3277,6 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
             onDismiss()
             return
         }
-        val gb = customGb.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
-        if (customGb.isNotBlank() && gb == null) { errorRes = R.string.invalid_gb; return }
-        val price = customPrice.trim().let { if (it.isEmpty()) null else it.toLongOrNull() }
-        if (customPrice.isNotBlank() && price == null) { errorRes = R.string.invalid_price; return }
         val expiresAt = customDateMs?.let { ExpiryInput.night12(it) }
         vm.createKey(
             gb = gb, expiresAtEpochMs = expiresAt, isCredit = isCredit, priceKs = price,
@@ -3027,7 +3295,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
             ) {
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; errorRes = null },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
                     label = { Text(stringResource(R.string.key_name) + " *") },
                     placeholder = { Text(stringResource(R.string.key_name)) },
                     singleLine = true,
@@ -3058,7 +3326,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     OutlinedTextField(
                         value = customGb,
                         onValueChange = { customGb = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(56.dp).onFocusChanged { gbFocused = it.isFocused },
+                        modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { gbFocused = it.isFocused },
                         label = { Text(stringResource(R.string.custom_gb)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -3067,7 +3335,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     OutlinedTextField(
                         value = customPrice,
                         onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(56.dp).onFocusChanged { priceFocused = it.isFocused },
+                        modifier = Modifier.weight(1f).height(60.dp).onFocusChanged { priceFocused = it.isFocused },
                         label = { Text(stringResource(R.string.custom_price)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -3087,28 +3355,36 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     }
                     Text(stringResource(R.string.credit_one_line), fontSize = 14.sp)
                 }
-                CheckBoxCard(
-                    checked = dontCount,
-                    onCheckedChange = { dontCount = it },
-                    label = stringResource(R.string.dont_count),
-                    modifier = Modifier.fillMaxWidth(),
-                    compact = true,
-                )
+                // v1.0.15: NO bordered boxes around the checkboxes
+                // (sample v1015-addkey-sample.png) — plain rows, and
+                // ALL checkbox squares share ONE left edge (Credit,
+                // Don't count, TG), with VIBER in a fixed second
+                // column on the same row. Same Unspecified minimum
+                // size as the Credit row above, so the squares line
+                // up exactly. Nothing removed — only the boxes.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        Checkbox(checked = dontCount, onCheckedChange = { dontCount = it })
+                    }
+                    Text(stringResource(R.string.dont_count), fontSize = 14.sp)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CheckBoxCard(
-                        checked = isTelegram,
-                        onCheckedChange = { isTelegram = it },
-                        label = "TG",
-                        modifier = Modifier.weight(1f),
-                        compact = true,
-                    )
-                    CheckBoxCard(
-                        checked = isViber,
-                        onCheckedChange = { isViber = it },
-                        label = stringResource(R.string.viber),
-                        modifier = Modifier.weight(1f),
-                        compact = true,
-                    )
+                    Box(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                Checkbox(checked = isTelegram, onCheckedChange = { isTelegram = it })
+                            }
+                            Text("TG", fontSize = 14.sp)
+                        }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                Checkbox(checked = isViber, onCheckedChange = { isViber = it })
+                            }
+                            Text(stringResource(R.string.viber), fontSize = 14.sp)
+                        }
+                    }
                 }
                 if (errorRes != null) {
                     Text(stringResource(errorRes!!), color = KhpColors.Red, fontSize = 14.sp)
@@ -3125,9 +3401,33 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
+    // v1.0.15 (item 12): duplicate-name warning — lime "Create anyway"
+    // (NOT the red ConfirmDialog: creating is not destructive).
+    if (showDuplicateConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDuplicateConfirm = false },
+            title = { Text(stringResource(R.string.add_key_title), fontWeight = FontWeight.Bold) },
+            text = { Text(stringResource(R.string.duplicate_key_warning, name.trim())) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDuplicateConfirm = false
+                        duplicateConfirmed = true
+                        create()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                ) { Text(stringResource(R.string.create_anyway), fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDuplicateConfirm = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
 }
 
-/** v1.0.7: bordered checkbox box (Don't-count / TG / VIBER). v1.0.13
+/** v1.0.7: bordered checkbox box — v1.0.15: the Add-key dialog uses
+ *  plain rows now, so this box lives only in the Edit-key dialog
+ *  (Don't-count / TG / VIBER there keep their borders). v1.0.13
  *  [compact] is the Add-key one-screen layout: the Checkbox drops its
  *  48dp minimum touch target (18dp box) and the row padding tightens —
  *  the Edit-key dialog keeps the roomy default. */
@@ -3172,7 +3472,10 @@ private fun DatePickerField(
     /** v1.0.13: 48dp field for the Add-key one-screen layout.
      *  v1.0.14: 56dp — 48dp cut off the typed date text at the
      *  bottom (see AddKeyDialog); the one-screen fit is kept by
-     *  the tighter gaps/rows there instead. */
+     *  the tighter gaps/rows there instead.
+     *  v1.0.15: 60dp — fields a touch taller with more inner
+     *  padding so the text sits fully clear; the fit is kept by
+     *  the tighter preset rows (4dp compact padding). */
     compact: Boolean = false,
 ) {
     var showPicker by remember { mutableStateOf(false) }
@@ -3180,7 +3483,7 @@ private fun DatePickerField(
         value = dateMs?.let { ExpiryInput.formatDateDdMmYyyy(it) } ?: "",
         onValueChange = {},
         modifier = Modifier.fillMaxWidth()
-            .let { if (compact) it.height(56.dp) else it }
+            .let { if (compact) it.height(60.dp) else it }
             .clickable(enabled = enabled) { showPicker = true },
         label = { Text(stringResource(R.string.custom_expiry_date)) },
         placeholder = { Text("dd/mm/yyyy") },
@@ -3231,8 +3534,9 @@ private fun localMidnightOfUtcDate(utcMs: Long): Long {
 /** v1.0.7: preset row — v1.0.13 [compact] is the Add-key one-screen
  *  layout (~40dp rows: 15sp text, 8dp vertical padding). v1.0.14:
  *  compact padding is 6dp (~36dp rows) to pay for the taller 56dp
- *  text fields — the dialog still fits one screen. The Edit-key
- *  dialog keeps the roomy default. */
+ *  text fields — the dialog still fits one screen. v1.0.15:
+ *  compact padding is 4dp (~32dp rows) to pay for the taller 60dp
+ *  fields. The Edit-key dialog keeps the roomy default. */
 @Composable
 private fun PresetRow(
     preset: KeyPreset,
@@ -3257,7 +3561,7 @@ private fun PresetRow(
             )
             .clickable(enabled = enabled, onClick = onClick)
             .alpha(if (enabled) 1f else 0.4f)
-            .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 10.dp),
+            .padding(horizontal = 12.dp, vertical = if (compact) 4.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -3424,10 +3728,18 @@ private fun EditKeyDialog(
 @Composable
 private fun PresetEditorDialog(vm: MainViewModel, onDismiss: () -> Unit) {
     val presets by vm.presets.collectAsState()
+    // v1.0.15: the rows are the ACTUAL presets, variable length — a
+    // small red − circle at the left of every row removes it, "+ Add
+    // preset" appends a blank row (e.g. for a 6M preset). The last
+    // remaining preset cannot be removed (its − is greyed/disabled).
+    // Removing a preset never touches keys already made with it —
+    // presets are only defaults for new keys. The column scrolls so
+    // many rows cannot overflow the dialog. Cancel / Save stay at
+    // the bottom. (Sample v1015-presets-sample.png.)
     var rows by remember {
         mutableStateOf(
-            (presets + List(3) { KeyPreset(1, 400, 4000) }).take(3)
-                .map { Triple(it.months.toString(), it.gb.toString(), it.priceKs.toString()) },
+            presets.map { Triple(it.months.toString(), it.gb.toString(), it.priceKs.toString()) }
+                .ifEmpty { listOf(Triple("", "", "")) },
         )
     }
     var showError by remember { mutableStateOf(false) }
@@ -3436,9 +3748,29 @@ private fun PresetEditorDialog(vm: MainViewModel, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.key_presets), fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            ) {
                 rows.forEachIndexed { i, triple ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val canRemove = rows.size > 1
+                        Box(
+                            modifier = Modifier.size(28.dp)
+                                .background(
+                                    if (canRemove) KhpColors.Red else KhpColors.SurfaceHigh,
+                                    CircleShape,
+                                )
+                                .clickable(enabled = canRemove) {
+                                    rows = rows.filterIndexed { j, _ -> j != i }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("−", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
                         OutlinedTextField(
                             value = triple.first,
                             onValueChange = { v -> rows = rows.toMutableList().also { it[i] = triple.copy(first = v.filter { c -> c.isDigit() }) } },
@@ -3464,6 +3796,12 @@ private fun PresetEditorDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                             singleLine = true,
                         )
                     }
+                }
+                TextButton(
+                    onClick = { rows = rows + Triple("", "", "") },
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    Text(stringResource(R.string.add_preset), color = KhpColors.Lime)
                 }
                 if (showError) {
                     Text(stringResource(R.string.invalid_preset), color = KhpColors.Red, fontSize = 14.sp)
@@ -4095,10 +4433,9 @@ private fun SettingsScreen(
     val context = LocalContext.current
     val app = context.applicationContext as App
     val scope = rememberCoroutineScope()
-    var lang by remember {
-        val prefs = context.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
-        mutableStateOf(prefs.getString("language", "") ?: "")
-    }
+    // v1.0.15: when the last backup was actually sent (for the
+    // "Last sent: ..." line under "Backup now").
+    val lastBackupSentAt by vm.lastBackupSentAt.collectAsState()
     // v1.0.4: App Lock (PIN) state.
     var lockEnabled by remember { mutableStateOf(App.isAppLockEnabled(app)) }
     var showSetPin by remember { mutableStateOf(false) }
@@ -4119,17 +4456,10 @@ private fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(stringResource(R.string.language), fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            LanguageOption("my", stringResource(R.string.language_burmese), lang) {
-                lang = it; App.setLanguage(context.applicationContext as android.app.Application, it)
-            }
-            LanguageOption("en", stringResource(R.string.language_english), lang) {
-                lang = it; App.setLanguage(context.applicationContext as android.app.Application, it)
-            }
-            LanguageOption("", stringResource(R.string.language_system), lang) {
-                lang = it; App.setLanguage(context.applicationContext as android.app.Application, it)
-            }
-            Spacer(Modifier.height(16.dp))
+            // v1.0.15: NO Language section — Burmese does not work on
+            // his phone, so the whole section is gone and the app is
+            // English-only; Appearance is the first section (sample
+            // v1015-no-language-sample.png).
             Text(stringResource(R.string.appearance), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             LanguageOption("dark", stringResource(R.string.dark_mode), if (darkMode) "dark" else "light") {
                 onToggleDarkMode(true)
@@ -4206,10 +4536,36 @@ private fun SettingsScreen(
                         },
                     )
                 }
+                // v1.0.15: "Backup now" sits directly under the toggle
+                // — the important action goes atop of all (sample
+                // v1015-backupnow-sample.png). Full-width lime button
+                // with a "Last sent: ..." line under it ("Never sent
+                // yet" when no backup has ever been sent).
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = { vm.backupNow() },
+                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) { Text(stringResource(R.string.auto_backup_now), fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+                Text(
+                    text = if (lastBackupSentAt != null) {
+                        stringResource(
+                            R.string.backup_last_sent,
+                            SimpleDateFormat("MMM d, yyyy hh:mm a", Locale.US)
+                                .format(Date(lastBackupSentAt!!)),
+                        )
+                    } else {
+                        stringResource(R.string.backup_never_sent)
+                    },
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
                 // v1.0.11: two bots — one (bot token + chat ID) entry per
                 // bot; each bot sends the backup to its paired chat ID.
-                // "+ Add bot" appends another empty entry. No removal UI:
-                // a blank entry is simply skipped at send time.
+                // "+ Add bot" appends another empty entry. v1.0.15: the
+                // red − circle on a Bot heading removes that entry (the
+                // last one stays); a blank entry is simply skipped at
+                // send time.
                 settings.entries.forEachIndexed { index, entry ->
                     val heading = when (index) {
                         0 -> stringResource(R.string.auto_backup_bot_1)
@@ -4217,7 +4573,33 @@ private fun SettingsScreen(
                         else -> stringResource(R.string.auto_backup_bot_number, index + 1)
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text(heading, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            heading, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // v1.0.15: red − circle removes this bot entry;
+                        // the last remaining entry cannot be removed
+                        // (greyed −, mirrors the presets guard).
+                        val canRemoveBot = settings.entries.size > 1
+                        Box(
+                            modifier = Modifier.size(28.dp)
+                                .background(
+                                    if (canRemoveBot) KhpColors.Red else KhpColors.SurfaceHigh,
+                                    CircleShape,
+                                )
+                                .clickable(enabled = canRemoveBot) {
+                                    save(
+                                        settings.copy(
+                                            entries = settings.entries.filterIndexed { i, _ -> i != index },
+                                        ),
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("−", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     fun updateEntry(next: AutoBackupEntry) {
                         val updated = settings.entries.toMutableList()
                             .also { it[index] = next }
@@ -4248,11 +4630,11 @@ private fun SettingsScreen(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.auto_backup_add_bot)) }
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.backupNow() },
-                    colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
-                ) { Text(stringResource(R.string.auto_backup_now), fontWeight = FontWeight.Bold) }
+                Text(
+                    text = stringResource(R.string.remove_bot_hint),
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
             Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.about), fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -4435,4 +4817,16 @@ private fun stringResource(resId: Int, vararg args: Any): String {
 private fun copyText(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("KHP Outline key", text))
+}
+
+/** v1.0.15: Share a key straight to Telegram (or any app) — the
+ *  tagged link through the Android share sheet, no manual
+ *  copy-paste-app-switch. Same tagged link as Copy Key. */
+private fun shareKeyLink(context: Context, row: KeyRow) {
+    val link = SsLink.taggedShareUrl(row.shareUrl, row.displayName, row.expiresAtEpochMs)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, link)
+    }
+    context.startActivity(Intent.createChooser(intent, context.getString(R.string.share)))
 }
