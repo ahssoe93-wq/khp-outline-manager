@@ -20,18 +20,20 @@ import java.util.concurrent.TimeUnit
 /**
  * v1.0.7: daily auto-backup to Telegram.
  *
- * One v2 backup file PER SERVER (never one combined file), sent once
- * per configured bot entry (v1.0.11: that bot -> its paired chat ID). The app's own full backup is sent — expiry, credit
- * and price included — so a dead server OR a lost phone restores
- * everything with nothing to re-enter by hand.
+ * One v2 backup file PER SERVER, plus (v1.0.12) ONE combined file with
+ * ALL servers sent last, each sent once per configured bot entry
+ * (v1.0.11: that bot -> its paired chat ID). The app's own full backup
+ * is sent — expiry, credit and price included — so a dead server OR a
+ * lost phone restores everything with nothing to re-enter by hand.
  *
  * - Unique work name: [AUTO_BACKUP_UNIQUE_WORK_NAME]
  * - Schedule: periodic, 24h interval, [ExistingPeriodicWorkPolicy.KEEP]
  *   (re-enqueueing never duplicates or resets the timer).
  * - Constraints: network connected.
- * - Resilient: each server is exported + sent inside its own try/catch,
- *   so one server's failure never aborts the others; failures are picked
- *   up again on the next run. doWork never throws: only a total failure
+ * - Resilient: each file is exported + sent inside its own try/catch,
+ *   so one file's failure never aborts the others (a failed combined
+ *   send never blocks the per-server files); failures are picked up
+ *   again on the next run. doWork never throws: only a total failure
  *   caused by a transient network error returns [androidx.work.ListenableWorker.Result.retry];
  *   everything else returns success/failure.
  * - Runs in the background only; it never blocks key creation.
@@ -60,31 +62,19 @@ class AutoBackupWorker(
         }
         val app = applicationContext as? App ?: return Result.failure()
         val repo = app.repository
-        val servers = try {
-            repo.getAllServers()
+        // v1.0.12: one build for the whole run — the per-server files and
+        // the combined all-servers file come from the same payload, so a
+        // server is refreshed once and both files agree with each other.
+        val fullServers = try {
+            repo.buildFullBackup().first
         } catch (e: IOException) {
             return Result.retry()
         } catch (e: Exception) {
-            Log.w(TAG, "auto-backup: cannot list servers", e)
+            Log.w(TAG, "auto-backup: cannot build backup", e)
             return Result.failure()
         }
-        val outcomes = mutableListOf<ServerBackupOutcome>()
-        for (server in servers) {
-            val outcome = try {
-                val json = repo.exportSingleServerBackup(server.id)
-                if (json == null) {
-                    ServerBackupOutcome(server.displayName, sentToChats = 0, networkError = false)
-                } else {
-                    sendServerBackup(server.displayName, json, settings)
-                }
-            } catch (e: IOException) {
-                ServerBackupOutcome(server.displayName, sentToChats = 0, networkError = true)
-            } catch (e: Exception) {
-                Log.w(TAG, "auto-backup: ${server.displayName} failed", e)
-                ServerBackupOutcome(server.displayName, sentToChats = 0, networkError = false)
-            }
-            outcomes += outcome
-        }
+        val runTimestamp = System.currentTimeMillis()
+        val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp)
         return decideWorkResult(outcomes)
     }
 
@@ -170,9 +160,86 @@ suspend fun sendServerBackup(
     return ServerBackupOutcome(serverName, sent, networkError)
 }
 
+/** v1.0.12: the combined backup's pseudo-server name — one file for ALL servers. */
+const val COMBINED_BACKUP_SERVER_NAME = "ALL_SERVERS"
+
+/** v1.0.12: filename for the combined all-servers backup file. */
+fun combinedBackupFileName(timestampMs: Long): String =
+    BackupCodec.backupFileName(COMBINED_BACKUP_SERVER_NAME, timestampMs)
+
+/** v1.0.12: caption for the combined all-servers backup file. */
+fun combinedBackupCaption(timestampMs: Long): String =
+    autoBackupCaption(COMBINED_BACKUP_SERVER_NAME, timestampMs)
+
 /**
- * doWork's result from the per-server outcomes. Retry ONLY when nothing
- * was sent anywhere and at least one server hit a transient network error;
+ * v1.0.12: send the combined all-servers backup — the existing full-backup
+ * v2 JSON ([BackupCodec.exportFull]) with every server in it. Same
+ * filename/caption shape as a per-server file, with ALL_SERVERS as the
+ * name. Thin wrapper over [sendServerBackup]; the send loop (every
+ * configured bot entry, that bot -> its paired chat ID) is shared.
+ */
+suspend fun sendCombinedBackup(
+    json: String,
+    settings: AutoBackupSettings,
+    timestampMs: Long = System.currentTimeMillis(),
+    send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
+): ServerBackupOutcome =
+    sendServerBackup(COMBINED_BACKUP_SERVER_NAME, json, settings, timestampMs, send)
+
+/**
+ * v1.0.12: send a whole run's backups — one file per server FIRST, then
+ * ONE combined all-servers file LAST, all sharing [timestampMs] (one run
+ * timestamp, so the per-server files and the combined file match). The
+ * combined file is skipped when there are no servers. Pure / testable:
+ * [send] defaults to null (the real Telegram sender); tests pass a fake.
+ *
+ * Resilient like the old per-server loop: each file is exported + sent
+ * inside its own try/catch, so one file's failure never aborts the
+ * others — a failed combined send still leaves the per-server files
+ * sent (and vice versa). An [IOException] marks the outcome as a
+ * transient network error (retry-eligible); anything else is recorded
+ * as a plain failure (no logging here — this function is unit-tested
+ * under plain JVM, where android.util.Log is a stub).
+ */
+suspend fun sendAllServerBackups(
+    fullServers: List<BackupCodec.FullBackupServer>,
+    settings: AutoBackupSettings,
+    timestampMs: Long = System.currentTimeMillis(),
+    send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
+): List<ServerBackupOutcome> {
+    val outcomes = mutableListOf<ServerBackupOutcome>()
+    for (server in fullServers) {
+        val outcome = try {
+            val json = BackupCodec.exportSingleServer(server)
+            sendServerBackup(server.name, json, settings, timestampMs, send)
+        } catch (e: IOException) {
+            ServerBackupOutcome(server.name, sentToChats = 0, networkError = true)
+        } catch (e: Exception) {
+            // No Log here: this is a pure / unit-testable function and
+            // android.util.Log is a stub under JVM unit tests.
+            ServerBackupOutcome(server.name, sentToChats = 0, networkError = false)
+        }
+        outcomes += outcome
+    }
+    if (fullServers.isNotEmpty()) {
+        val combined = try {
+            val json = BackupCodec.exportFull(fullServers)
+            sendCombinedBackup(json, settings, timestampMs, send)
+        } catch (e: IOException) {
+            ServerBackupOutcome(COMBINED_BACKUP_SERVER_NAME, sentToChats = 0, networkError = true)
+        } catch (e: Exception) {
+            // No Log here, same as above.
+            ServerBackupOutcome(COMBINED_BACKUP_SERVER_NAME, sentToChats = 0, networkError = false)
+        }
+        outcomes += combined
+    }
+    return outcomes
+}
+
+/**
+ * doWork's result from the run's outcomes (per-server files + the
+ * combined file). Retry ONLY when nothing
+ * was sent anywhere and at least one file hit a transient network error;
  * a partial success (or a pure config failure) returns success — the
  * failed servers are picked up again on the next daily run, and resending
  * the ones that already went out would spam the chats.

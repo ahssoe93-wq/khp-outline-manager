@@ -13,7 +13,7 @@
     <string name="search_label">Search</string>
     <string name="settings">Settings</string>
     <string name="about">About</string>
-    <string name="about_text">KHP Outline Manager v1.0.7 — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
+    <string name="about_text">KHP Outline Manager — manage Outline VPN servers and issue keys fast. Your Management API URLs are stored encrypted on this device only.</string>
     <string name="all_servers">All servers</string>
     <string name="appearance">Appearance</string>
     <string name="dark_mode">Dark</string>
@@ -266,6 +266,16 @@
     <string name="edit_key_label">Edit Key</string>
     <string name="change_server_label">Change Server</string>
     <string name="credits_unpaid_yet">Credit ( Unpaid yet )</string>
+    <!-- v1.0.12 -->
+    <string name="daily_sales_paid">Daily Sales ( Paid )</string>
+    <string name="select_keys">Select</string>
+    <string name="delete_keys">Delete keys</string>
+    <string name="delete_selected_confirm">Delete %1$d keys? This cannot be undone.</string>
+    <string name="selected_deleted">Deleted %1$d keys</string>
+    <plurals name="keys_selected">
+        <item quantity="one">1 selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
     <string name="unknown_date">Unknown date</string>
     <string name="no_sales_today">No sales yet today</string>
     <string name="no_credit_waiting">No credit waiting</string>

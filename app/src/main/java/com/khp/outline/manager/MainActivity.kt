@@ -303,6 +303,11 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             )
         }
     }
+    // v1.0.12: today's unpaid-credit totals for the drawer subtitle —
+    // credit keys issued today, still unpaid.
+    val todayCreditTotals = remember(unpaidCredits, presets) {
+        summarizeTodayCredit(unpaidCredits, presets)
+    }
     var showSettings by remember { mutableStateOf(false) }
     // v1.0.7: Daily Sales + Expiring soon are top-level screens from the drawer.
     var showDailySales by remember { mutableStateOf(false) }
@@ -424,6 +429,7 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onAbout = { closeDrawer(); dialog = Dialog.About },
                 onSettings = { closeDrawer(); showSettings = true },
                 todayTotals = todayTotals,
+                todayCreditTotals = todayCreditTotals,
                 onServerMenu = { dialog = Dialog.ServerMenu(it) },
             )
         },
@@ -626,6 +632,24 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     }
 }
 
+/**
+ * v1.0.12: TODAY's unpaid-credit totals for the drawer subtitle — credit
+ * keys issued today (by creation day) that are still unpaid. The caller
+ * passes only still-unpaid keys; keys with no creation time are not
+ * counted (their day is unknown).
+ */
+fun summarizeTodayCredit(
+    keys: List<UnpaidCreditKey>,
+    presets: List<KeyPreset>,
+    nowMs: Long = System.currentTimeMillis(),
+): SalesTotals {
+    val today = dayStartMs(nowMs)
+    val todays = keys.filter {
+        it.createdAtEpochMs != null && dayStartMs(it.createdAtEpochMs) == today
+    }
+    return summarizeCredit(todays, presets)
+}
+
 // ---------------------------------------------------------------- drawer ---
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -643,6 +667,7 @@ private fun DrawerContent(
     onAbout: () -> Unit,
     onSettings: () -> Unit,
     todayTotals: SalesTotals,
+    todayCreditTotals: SalesTotals,
     onServerMenu: (String) -> Unit,
 ) {
     // v1.0.7: pinned servers stay at the TOP of the drawer list.
@@ -736,7 +761,7 @@ private fun DrawerContent(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.DateRange, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
                 Spacer(Modifier.width(12.dp))
-                Text(text = stringResource(R.string.daily_sales), fontSize = 16.sp)
+                Text(text = stringResource(R.string.daily_sales_paid), fontSize = 16.sp)
             }
             // v1.0.9: today's totals under the item, comma format, only when
             // today has sales — "Today: 1 key • 10,000 ks".
@@ -754,13 +779,27 @@ private fun DrawerContent(
         // v1.0.10: single drawer row — the day-grouped unpaid-credit list
         // with Paid buttons lives on its own screen now (a long inline
         // list in the menu looked childish).
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onUnpaidCredit).padding(horizontal = 28.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // v1.0.12: today's unpaid-credit totals under the item, same style
+        // as Daily Sales — "Today: 2 keys • 10000 ks".
+        Column(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onUnpaidCredit)
+                .padding(horizontal = 28.dp, vertical = 10.dp),
         ) {
-            Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
-            Spacer(Modifier.width(12.dp))
-            Text(text = stringResource(R.string.credits_unpaid_yet), fontSize = 16.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
+                Spacer(Modifier.width(12.dp))
+                Text(text = stringResource(R.string.credits_unpaid_yet), fontSize = 16.sp)
+            }
+            if (todayCreditTotals.keys > 0) {
+                Text(
+                    text = stringResource(
+                        R.string.today_sales_totals,
+                        todayCreditTotals.keysText(), todayCreditTotals.amountText(),
+                    ),
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                    modifier = Modifier.padding(start = 36.dp, top = 2.dp),
+                )
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onExpiringSoon).padding(horizontal = 28.dp, vertical = 14.dp),
@@ -1243,30 +1282,33 @@ private fun UnpaidCreditScreen(
                         )
                     }
                     items(group.keys, key = { it.serverId + "/" + it.keyId }) { key ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(vertical = 3.dp),
-                        ) {
+                        // v1.0.12: the name NEVER truncates — it takes its
+                        // own line at full width and wraps; price + Paid
+                        // sit on the line below.
+                        Column(modifier = Modifier.padding(vertical = 3.dp)) {
                             Text(
                                 text = plainKeyName(key.name),
-                                fontSize = 14.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis, softWrap = false,
-                                modifier = Modifier.weight(1f),
+                                fontSize = 14.sp, softWrap = true,
                             )
-                            Text(
-                                text = if (key.priceKs != null) "${key.priceKs} ks" else "",
-                                fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Button(
-                                onClick = { onMarkPaid(key.serverId, key.keyId) },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = KhpColors.Lime, contentColor = Color.Black,
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                             ) {
-                                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text(
+                                    text = if (key.priceKs != null) "${key.priceKs} ks" else "",
+                                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                                )
+                                Spacer(Modifier.weight(1f))
+                                Button(
+                                    onClick = { onMarkPaid(key.serverId, key.keyId) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = KhpColors.Lime, contentColor = Color.Black,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) {
+                                    Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -1313,6 +1355,16 @@ private fun KeysScreen(
     var showCreditDialog by remember { mutableStateOf(false) }
     val reachable by vm.serverReachable.collectAsState()
     var menuOpen by remember { mutableStateOf(false) }
+    // v1.0.12: bulk select + delete — entered from the top ⋮ menu.
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteSelected by remember { mutableStateOf(false) }
+    fun exitSelection() {
+        selectionMode = false
+        selectedKeys = emptySet()
+    }
+    // Back exits selection mode first, without deleting anything.
+    BackHandler(enabled = selectionMode) { exitSelection() }
     val listState = rememberLazyListState()
 
     // v1.0.7: load today's sales for the today-only summary.
@@ -1414,6 +1466,14 @@ private fun KeysScreen(
                         Icon(Icons.Filled.MoreVert, contentDescription = null)
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        // v1.0.12: bulk select — "Select" enters selection
+                        // mode (small checkbox at the left of each card).
+                        if (!selectionMode) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.select_keys)) },
+                                onClick = { menuOpen = false; selectionMode = true },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.server_settings)) },
                             onClick = { menuOpen = false; onServerSettings() },
@@ -1437,21 +1497,55 @@ private fun KeysScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = onAddKey,
-                containerColor = KhpColors.Lime,
-                contentColor = Color.Black,
-                icon = {
-                    if (isCreating) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black, strokeWidth = 3.dp)
-                    else Icon(Icons.Filled.Add, contentDescription = null)
-                },
-                text = {
-                    Text(
-                        if (isCreating) stringResource(R.string.refreshing) else stringResource(R.string.add_key),
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-            )
+            // v1.0.12: the bottom selection bar replaces the Add key FAB.
+            if (!selectionMode) {
+                ExtendedFloatingActionButton(
+                    onClick = onAddKey,
+                    containerColor = KhpColors.Lime,
+                    contentColor = Color.Black,
+                    icon = {
+                        if (isCreating) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black, strokeWidth = 3.dp)
+                        else Icon(Icons.Filled.Add, contentDescription = null)
+                    },
+                    text = {
+                        Text(
+                            if (isCreating) stringResource(R.string.refreshing) else stringResource(R.string.add_key),
+                            fontWeight = FontWeight.Bold,
+                        )
+                    },
+                )
+            }
+        },
+        bottomBar = {
+            // v1.0.12: selection bar — "N selected" + Cancel + red Delete.
+            if (selectionMode) {
+                Column(modifier = Modifier.fillMaxWidth().background(KhpColors.Surface)) {
+                    HorizontalDivider(color = KhpColors.SurfaceHigh)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = pluralStringResource(R.plurals.keys_selected, selectedKeys.size, selectedKeys.size),
+                            fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        OutlinedButton(onClick = { exitSelection() }) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { showDeleteSelected = true },
+                            enabled = selectedKeys.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = KhpColors.Red, contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(stringResource(R.string.delete), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
@@ -1554,6 +1648,9 @@ private fun KeysScreen(
                         KeyRowCard(
                             row = row,
                             highlighted = row.keyId == lastCreated,
+                            selectionMode = selectionMode,
+                            selected = selectedKeys.contains(row.keyId),
+                            onToggleSelect = { selectedKeys = toggleSelection(selectedKeys, row.keyId) },
                             onCopy = { onCopyKey(row) },
                             onQr = { onQrKey(row) },
                             onEdit = { onEditKey(row) },
@@ -1593,6 +1690,22 @@ private fun KeysScreen(
             totals = creditTotals,
             onMarkPaid = { row -> vm.markKeyPaid(row.serverId, row.keyId) },
             onDismiss = { showCreditDialog = false },
+        )
+    }
+    // v1.0.12: bulk-delete confirm — deletes exactly the selected keys,
+    // together; Cancel / dismiss deletes nothing.
+    if (showDeleteSelected) {
+        ConfirmDialog(
+            titleRes = R.string.delete_keys,
+            bodyText = stringResource(R.string.delete_selected_confirm, selectedKeys.size),
+            confirmRes = R.string.delete,
+            onDismiss = { showDeleteSelected = false },
+            onConfirm = {
+                val toDelete = selectedKeys.toList()
+                showDeleteSelected = false
+                exitSelection()
+                vm.deleteKeys(serverId, toDelete)
+            },
         )
     }
 }
@@ -1730,16 +1843,22 @@ private fun TotalsHeaderRow(header: BigDialogHeader) {
 private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = null) {
     // v1.0.10: white-on-dark everywhere in the row — OnBackground is
     // white in the dark theme (and stays readable in light mode).
-    val nameWeight = if (trailing == null) 118f else 70f
-    val timeWeight = if (trailing == null) 76f else 66f
-    val termWeight = if (trailing == null) 52f else 40f
-    val priceWeight = if (trailing == null) 96f else 82f
+    // v1.0.12: a credit row (trailing = Paid button) NEVER truncates its
+    // name — the Paid button moves to its own line below the row, so the
+    // name gets the full one-line column widths and wraps instead of
+    // ellipsizing. Sales rows keep the one-line layout.
+    val nameWeight = 118f
+    val timeWeight = 76f
+    val termWeight = 52f
+    val priceWeight = 96f
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "${row.number}. ${row.name}",
                 fontSize = 13.sp, fontWeight = FontWeight.Bold, color = KhpColors.OnBackground,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
+                maxLines = if (trailing == null) 1 else Int.MAX_VALUE,
+                overflow = if (trailing == null) TextOverflow.Ellipsis else TextOverflow.Visible,
+                softWrap = trailing != null,
                 modifier = Modifier.weight(nameWeight),
             )
             Text(
@@ -1758,7 +1877,14 @@ private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = n
                 maxLines = 1, softWrap = false, textAlign = TextAlign.End,
                 modifier = Modifier.weight(priceWeight),
             )
-            trailing?.invoke()
+        }
+        if (trailing != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                trailing()
+            }
         }
         row.paidNote?.let { note ->
             Text(
@@ -1956,6 +2082,11 @@ private fun KeyRowCard(
     isTelegram: Boolean = false,
     isViber: Boolean = false,
     alerts: List<UsageAlertReason> = emptyList(),
+    // v1.0.12: bulk select — a small checkbox at the left of the card;
+    // tapping the card toggles it instead of opening the menu.
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // v1.0.7: display name carries the expiry tag.
@@ -1963,9 +2094,15 @@ private fun KeyRowCard(
         SsLink.displayName(row.displayName, row.expiresAtEpochMs)
     }
     Card(
-        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = { menuOpen = true }, onLongClick = { menuOpen = true }),
+        modifier = Modifier.fillMaxWidth().combinedClickable(
+            onClick = { if (selectionMode) onToggleSelect() else menuOpen = true },
+            onLongClick = { if (!selectionMode) menuOpen = true },
+        ),
         shape = RoundedCornerShape(12.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, if (highlighted) KhpColors.Lime else KhpColors.SurfaceHigh),
+        border = androidx.compose.foundation.BorderStroke(
+            if (selected) 2.dp else 1.dp,
+            if (selected || highlighted) KhpColors.Lime else KhpColors.SurfaceHigh,
+        ),
         colors = CardDefaults.cardColors(
             containerColor = if (highlighted) {
                 if (KhpColors.dark) Color(0xFF2E3B12) else Color(0xFFE9F7C9)
@@ -1974,7 +2111,10 @@ private fun KeyRowCard(
             },
         ),
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+        // v1.0.12: in selection mode the checkbox sits at the left and
+        // the whole card body shifts right (approved sample
+        // v1012-bulkdelete-sample.png).
+        val cardBody: @Composable () -> Unit = {
             // v1.0.11: pills sit in FIXED slots, right-aligned as a group,
             // so they line up top-to-bottom across cards: slot 1 = TG/VB,
             // slot 2 = Credit, slot 3 = 'Moved from …'. An empty slot
@@ -2108,6 +2248,18 @@ private fun KeyRowCard(
                 Text(text = row.serverName, color = KhpColors.OnSurfaceMuted, fontSize = 13.sp)
             }
         }
+        if (selectionMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                SelectionCheckbox(selected = selected, modifier = Modifier.padding(top = 2.dp))
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) { cardBody() }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) { cardBody() }
+        }
     }
     if (menuOpen) {
         KeyMenuDialog(
@@ -2119,6 +2271,38 @@ private fun KeyRowCard(
             onChangeServer = { menuOpen = false; onChangeServer() },
             onDelete = { menuOpen = false; onDelete() },
         )
+    }
+}
+
+/**
+ * v1.0.12: the bulk-select checkbox — a SMALL 16dp circle (radius 8dp,
+ * per the approved sample v1012-bulkdelete-sample.png; big circles are
+ * hard to look at). Selected: lime fill + black check. Unselected: grey
+ * outline, empty.
+ */
+@Composable
+private fun SelectionCheckbox(selected: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier.size(16.dp)
+            .background(
+                if (selected) KhpColors.Lime else Color.Transparent,
+                CircleShape,
+            )
+            .border(
+                2.dp,
+                if (selected) KhpColors.Lime else KhpColors.OnSurfaceMuted,
+                CircleShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            Icon(
+                Icons.Filled.Check,
+                contentDescription = null,
+                tint = Color.Black,
+                modifier = Modifier.size(12.dp),
+            )
+        }
     }
 }
 
@@ -3572,6 +3756,12 @@ private fun SettingsScreen(
             }
             Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.about), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            // v1.0.12: the REAL installed version (BuildConfig) — the old
+            // about_text carried a hardcoded "v1.0.7" and went stale.
+            Text(
+                stringResource(R.string.version_label, BuildConfig.VERSION_NAME),
+                color = KhpColors.OnSurfaceMuted,
+            )
             Text(stringResource(R.string.about_text), color = KhpColors.OnSurfaceMuted)
             // v1.0.8: in-app update — manual check. A manual check may
             // speak (latest / offline toasts); the automatic launch check

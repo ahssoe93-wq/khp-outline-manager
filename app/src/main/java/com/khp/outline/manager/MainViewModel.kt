@@ -31,7 +31,8 @@ import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
 import com.khp.outline.manager.repository.OutlineRepository.MoveResult
-import com.khp.outline.manager.worker.sendServerBackup
+import com.khp.outline.manager.worker.COMBINED_BACKUP_SERVER_NAME
+import com.khp.outline.manager.worker.sendAllServerBackups
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +71,14 @@ fun sortKeyRows(rows: List<KeyRow>, mode: SortMode): List<KeyRow> = when (mode) 
 /** Pure hide-expired filter (v1.0.4, unit-tested). */
 fun filterExpiredRows(rows: List<KeyRow>, hideExpired: Boolean): List<KeyRow> =
     if (hideExpired) rows.filter { !it.isExpired } else rows
+
+/** v1.0.12: bulk-select toggle — pure, unit-tested. */
+fun toggleSelection(selected: Set<String>, keyId: String): Set<String> =
+    if (selected.contains(keyId)) selected - keyId else selected + keyId
+
+/** v1.0.12: the rows a bulk delete removes — exactly the selected ids, in list order. */
+fun keysToDelete(selected: Set<String>, rows: List<KeyRow>): List<KeyRow> =
+    rows.filter { selected.contains(it.keyId) }
 
 /** v1.0.9: GB is provided for Add key — a preset is selected (its GB
  *  counts) or a Custom GB over 0 was typed. Name-only + no GB must not
@@ -585,6 +594,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * v1.0.12: delete several keys together — server delete + local
+     * removal per key, ONE refresh after, no per-key reloads. The toast
+     * reports how many were actually deleted.
+     */
+    fun deleteKeys(serverId: String, keyIds: List<String>) {
+        if (keyIds.isEmpty()) return
+        viewModelScope.launch {
+            var deleted = 0
+            for (keyId in keyIds) {
+                if (repo.deleteKey(serverId, keyId)) deleted++
+            }
+            refreshServer(serverId)
+            if (deleted > 0) _toast.emit(ToastMsg(R.string.selected_deleted, listOf(deleted)))
+            else _toast.emit(ToastMsg(R.string.error_delete))
+        }
+    }
+
+    /**
      * v1.0.8: move a key to another server. One move at a time. On
      * success the list switches to the TARGET server (the key lives there
      * now). A failed create leaves the original untouched; a failed delete
@@ -827,8 +854,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * v1.0.7: 'Backup now' — send every server's backup file to Telegram
      * immediately, using the same per-server export + send core as the
-     * daily worker. The bot token / chat IDs come from the user's own
-     * Settings entries — never hardcoded, never prefilled.
+     * daily worker. v1.0.12: one combined all-servers file is sent last,
+     * same as the daily worker. The bot token / chat IDs come from the
+     * user's own Settings entries — never hardcoded, never prefilled.
      */
     fun backupNow() {
         viewModelScope.launch {
@@ -843,14 +871,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _toast.emit(ToastMsg(R.string.auto_backup_no_config))
                 return@launch
             }
-            val sentServers = withContext(Dispatchers.IO) {
-                var sent = 0
-                for (server in repo.getAllServers()) {
-                    val json = repo.exportSingleServerBackup(server.id) ?: continue
-                    val outcome = sendServerBackup(server.displayName, json, settings)
-                    if (outcome.sentToChats > 0) sent++
+            // v1.0.12: one build for the whole run (per-server files +
+            // combined all-servers file last), sharing one run timestamp
+            // — same core as the daily worker ([sendAllServerBackups]).
+            // The toast still counts SERVERS sent, not files.
+            val sentServers = try {
+                withContext(Dispatchers.IO) {
+                    val fullServers = repo.buildFullBackup().first
+                    val runTimestamp = System.currentTimeMillis()
+                    val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp)
+                    outcomes.count {
+                        it.serverName != COMBINED_BACKUP_SERVER_NAME && it.sentToChats > 0
+                    }
                 }
-                sent
+            } catch (e: Exception) {
+                0
             }
             if (sentServers > 0) {
                 _toast.emit(ToastMsg(R.string.auto_backup_sent, listOf(sentServers)))

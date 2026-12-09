@@ -13,7 +13,7 @@
     <string name="search_label">ရှာရန်</string>
     <string name="settings">ဆက်တင်များ</string>
     <string name="about">အကြောင်း</string>
-    <string name="about_text">KHP Outline Manager v1.0.7 — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
+    <string name="about_text">KHP Outline Manager — Outline VPN ဆာဗာများကို စီမံပြီး သော့များကို မြန်မြန်ထုတ်နိုင်သော အက်(ပ်)ဖြစ်ပါတယ်။ Management API URL များကို ဒီဖုန်းထဲမှာသာ ကုဒ်ဝှက် သိမ်းထားပါတယ်။</string>
     <string name="all_servers">ဆာဗာအားလုံး</string>
     <string name="appearance">အမြင်ပုံစံ</string>
     <string name="dark_mode">အမှောင်ပုံစံ</string>
@@ -266,6 +266,16 @@
     <string name="edit_key_label">သော့ ပြင်ရန်</string>
     <string name="change_server_label">ဆာဗာ ပြောင်းရန်</string>
     <string name="credits_unpaid_yet">Credit ( Unpaid yet )</string>
+    <!-- v1.0.12 -->
+    <string name="daily_sales_paid">Daily Sales ( Paid )</string>
+    <string name="select_keys">ရွေးရန်</string>
+    <string name="delete_keys">သော့များ ဖျက်ရန်</string>
+    <string name="delete_selected_confirm">သော့ %1$d ခု ဖျက်မှာလား။ ပြန်ပြင်၍ မရပါ။</string>
+    <string name="selected_deleted">သော့ %1$d ခု ဖျက်ပြီးပါပြီ</string>
+    <plurals name="keys_selected">
+        <item quantity="one">1 ခု ရွေးထားပါတယ်</item>
+        <item quantity="other">%1$d ခု ရွေးထားပါတယ်</item>
+    </plurals>
     <string name="unknown_date">ရက် မသိပါ</string>
     <string name="no_sales_today">ဒီနေ့ ရောင်းရငွေ မရှိသေးပါ</string>
     <string name="no_credit_waiting">စောင့်နေတဲ့ အကြွေး မရှိပါ</string>
