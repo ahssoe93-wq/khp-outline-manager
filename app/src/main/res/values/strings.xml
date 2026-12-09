@@ -288,4 +288,8 @@
     <string name="enable_key">Enable key</string>
     <string name="key_disabled">Key disabled</string>
     <string name="key_enabled">Key enabled</string>
+    <!-- v1.0.14 -->
+    <string name="disabled_badge">Disabled</string>
+    <string name="key_state_on">ON</string>
+    <string name="key_state_off">OFF</string>
 </resources>

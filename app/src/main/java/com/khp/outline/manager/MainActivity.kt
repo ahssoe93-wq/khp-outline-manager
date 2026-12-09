@@ -83,6 +83,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -579,7 +580,12 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             vm = vm,
             onDismiss = { dialog = Dialog.None },
         )
-        Dialog.About -> AboutDialog(onDismiss = { dialog = Dialog.None })
+        Dialog.About -> AboutDialog(
+            onDismiss = { dialog = Dialog.None },
+            vm = vm,
+            onUpdateAvailable = { release -> dialog = Dialog.UpdateAvailable(release) },
+            onUpdateNoAsset = { release -> dialog = Dialog.UpdateNoAsset(release) },
+        )
         is Dialog.ServerMenu -> {
             val server = servers.firstOrNull { it.id == d.serverId }
             if (server != null) ServerMenuDialog(
@@ -676,6 +682,37 @@ fun summarizeTodayCredit(
 
 // ---------------------------------------------------------------- drawer ---
 
+/**
+ * v1.0.14: drawer "Today:" subtitle (sample
+ * v1014-neon-values-sample.png) — the LABEL ("Today:") stays grey, the
+ * VALUES (key count, amount) are neon green and bold, with wide gaps
+ * around the "•". The label comes from R.string.today_badge ("Today" /
+ * "ယနေ့") so both locales keep working. Shared by the Daily Sales and
+ * Credit rows — one change covers both.
+ */
+@Composable
+private fun TodayTotalsLine(keysText: String, amountText: String, modifier: Modifier = Modifier) {
+    Text(
+        text = buildAnnotatedString {
+            withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) {
+                append(stringResource(R.string.today_badge))
+                append(": ")
+            }
+            withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
+                append(keysText)
+            }
+            withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) {
+                append("   •   ")
+            }
+            withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
+                append(amountText)
+            }
+        },
+        fontSize = 13.sp,
+        modifier = modifier,
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerContent(
@@ -702,12 +739,29 @@ private fun DrawerContent(
         )
     }
     ModalDrawerSheet(drawerContainerColor = KhpColors.Background) {
-        Text(
-            text = stringResource(R.string.app_name),
-            fontWeight = FontWeight.Bold,
-            fontSize = 20.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
-        )
+        // v1.0.14: version at the top-right of the drawer header
+        // (sample v1014-about-drawer-sample.png) — BuildConfig, never
+        // hardcoded, so it updates itself every release. Small, quiet:
+        // lime 13sp beside the 20sp app name.
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.app_name),
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "v" + BuildConfig.VERSION_NAME,
+                color = KhpColors.Lime,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
         LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
             items(orderedServers, key = { it.id }) { server ->
                 val keys = allKeys.filter { it.serverId == server.id }
@@ -790,12 +844,9 @@ private fun DrawerContent(
             // v1.0.9: today's totals under the item, comma format, only when
             // today has sales — "Today: 1 key • 10,000 ks".
             if (todayTotals.keys > 0) {
-                Text(
-                    text = stringResource(
-                        R.string.today_sales_totals,
-                        todayTotals.keysText(), todayTotals.amountText(),
-                    ),
-                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                TodayTotalsLine(
+                    keysText = todayTotals.keysText(),
+                    amountText = todayTotals.amountText(),
                     modifier = Modifier.padding(start = 36.dp, top = 2.dp),
                 )
             }
@@ -815,12 +866,9 @@ private fun DrawerContent(
                 Text(text = stringResource(R.string.credits_unpaid_yet), fontSize = 16.sp)
             }
             if (todayCreditTotals.keys > 0) {
-                Text(
-                    text = stringResource(
-                        R.string.today_sales_totals,
-                        todayCreditTotals.keysText(), todayCreditTotals.amountText(),
-                    ),
-                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                TodayTotalsLine(
+                    keysText = todayCreditTotals.keysText(),
+                    amountText = todayCreditTotals.amountText(),
                     modifier = Modifier.padding(start = 36.dp, top = 2.dp),
                 )
             }
@@ -1164,14 +1212,17 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                     val term = monthTotals.termText()
                     Text(
                         text = buildAnnotatedString {
-                            append(monthTotals.keysText())
-                            if (term.isNotEmpty()) append(" $term")
-                            append(" ")
+                            // v1.0.14: values neon green (keys + term +
+                            // amount) with wide gaps — the same treatment
+                            // as the dialog headers; the month title
+                            // above stays white.
                             withStyle(SpanStyle(color = KhpColors.Lime, fontWeight = FontWeight.Bold)) {
+                                append(monthTotals.keysText())
+                                if (term.isNotEmpty()) append("  $term")
+                                append("  ")
                                 append(monthTotals.amountText())
                             }
                         },
-                        color = KhpColors.OnSurfaceMuted,
                         fontSize = 14.sp,
                     )
                 }
@@ -1931,24 +1982,33 @@ private fun SortBox(
 /**
  * v1.0.10: the BIG dialog header (approved sample
  * v109-sales-big-sample.png) — ONE line, bold, ALL CAPS, date first:
- * "DEC9 - SALES 2 KEYS 6 M 20000 KS" — amount lime, the rest white
- * (KhpColors.OnBackground, white in the dark theme). The header comes
+ * "DEC9  -  SALES  2 KEYS  6 M  20000 KS" — the label ("DEC9  -  SALES")
+ * white (KhpColors.OnBackground, white in the dark theme), ALL values
+ * lime (v1.0.14 — keys, term and amount, not just the amount), with a
+ * WIDE two-space gap between the label and the values. The header comes
  * from [bigDialogHeader]: a long header arrives already shrunk to 14sp,
- * or split into two lines, so it never clips or wraps mid-part.
+ * or split into two lines, so it never clips or wraps mid-part. Shared
+ * by the Sales, Credit and day-detail dialogs — one change covers all.
  */
 @Composable
 private fun TotalsHeaderRow(header: BigDialogHeader) {
     Column {
         header.lines.forEach { line ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = line.white, fontSize = header.fontSizeSp.sp,
-                    fontWeight = FontWeight.Bold, color = KhpColors.OnBackground,
-                    maxLines = 1, softWrap = false,
-                )
+                if (line.white.isNotEmpty()) {
+                    Text(
+                        text = line.white, fontSize = header.fontSizeSp.sp,
+                        fontWeight = FontWeight.Bold, color = KhpColors.OnBackground,
+                        maxLines = 1, softWrap = false,
+                    )
+                }
                 if (line.lime.isNotEmpty()) {
                     Text(
-                        text = " ${line.lime}", fontSize = header.fontSizeSp.sp,
+                        // The wide gap sits between label and values —
+                        // a values-only line (two-line header, line 2)
+                        // starts flush, with no leading gap.
+                        text = if (line.white.isNotEmpty()) "  ${line.lime}" else line.lime,
+                        fontSize = header.fontSizeSp.sp,
                         fontWeight = FontWeight.Bold, color = KhpColors.Lime,
                         maxLines = 1, softWrap = false,
                     )
@@ -2031,7 +2091,7 @@ private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = n
  * v1.0.10: tap Sales -> per-key rows in CREATION order, numbered from 1,
  * in the approved sample layout (v109-sales-big-sample.png): nearly
  * full-width dialog (8px margins), 13sp all-white rows, plain names (no
- * `_Exp_` suffix), one-line BIG header ("DEC9 - SALES 2 KEYS 6 M
+ * `_Exp_` suffix), one-line BIG header ("DEC9  -  SALES  2 KEYS  6 M
  * 20000 KS"). A next-day Paid credit sale carries its
  * "Dec 9 --> Dec 11 ( Paid )" note as a second line. Empty: centered
  * "No sales yet today".
@@ -2083,7 +2143,7 @@ private fun SalesDetailDialog(
 
 /**
  * v1.0.10: one day's detail — the same BIG header as the Sales dialog
- * ("DEC9 - SALES 2 KEYS 4 M 14000 KS", per-day totals), nearly
+ * ("DEC9  -  SALES  2 KEYS  4 M  14000 KS", per-day totals), nearly
  * full-width, per-server sub-headers that fit inside the dialog, and
  * 13sp all-white rows with plain names and the time on one line.
  */
@@ -2108,17 +2168,22 @@ private fun DayDetailDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                // v1.0.14: one small blank gap (16dp — one blank row
+                // height) between server groups, so they stop running
+                // together; rows inside a group keep their 10dp spacing.
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 byServer.forEach { (serverName, serverSales) ->
                     val serverTotals = summarizeSales(serverSales)
-                    Text(
-                        text = totalsHeaderText(serverName, serverTotals),
-                        fontSize = 13.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
-                    )
-                    saleRows(serverSales, keyCreatedAt).forEach { row ->
-                        SaleRowAligned(row = row)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = totalsHeaderText(serverName, serverTotals),
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
+                        )
+                        saleRows(serverSales, keyCreatedAt).forEach { row ->
+                            SaleRowAligned(row = row)
+                        }
                     }
                 }
             }
@@ -2131,7 +2196,7 @@ private fun DayDetailDialog(
 
 /** v1.0.10: tap Credit -> the SAME rows as Sales (name, created time,
  *  term "3 M", price "10000ks") plus a Paid button, under the same BIG
- *  header ("DEC9 - CREDIT 1 KEY 3 M 10000 KS"). [dayStartMs] is the
+ *  header ("DEC9  -  CREDIT  1 KEY  3 M  10000 KS"). [dayStartMs] is the
  *  newest pending key's issue day (the caller computes it — the rows
  *  carry no date). Empty: "No credit waiting". */
 @Composable
@@ -2264,7 +2329,11 @@ private fun KeyRowCard(
             // slot 2 = Credit, slot 3 = 'Moved from …'. An empty slot
             // keeps an invisible same-size pill so the later slots stay
             // in place (a Credit-only card still shows Credit in slot 2).
-            // The name takes the remaining width and ellipsizes.
+            // v1.0.14: slot 4 = Disabled (grey pill, Option A from
+            // v1014-disabled-sample.png) — a disabled key that also has
+            // TG/VB/Credit shows those pills PLUS Disabled, in the same
+            // slots. The name takes the remaining width and ellipsizes.
+            // The slot order itself is the pure [keyCardPills] helper.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = displayName,
@@ -2276,16 +2345,19 @@ private fun KeyRowCard(
                     modifier = Modifier.weight(1f),
                 )
                 val isUnpaidCredit = row.isCredit && row.paidAtEpochMs == null
-                if (isTelegram || isViber || isUnpaidCredit || row.movedFromServer != null) {
+                val pills = remember(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled) {
+                    keyCardPills(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled)
+                }
+                if (pills.isNotEmpty()) {
                     Spacer(Modifier.width(6.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         // Slot 1: TG / VB.
-                        if (isTelegram) {
+                        if (pills.contains(KeyCardPill.TG)) {
                             BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
-                        } else if (isViber) {
+                        } else if (pills.contains(KeyCardPill.VB)) {
                             BadgePill(text = "VB", containerColor = KhpColors.Lime, textColor = Color.Black)
                         } else {
                             Box(Modifier.alpha(0f)) {
@@ -2293,17 +2365,23 @@ private fun KeyRowCard(
                             }
                         }
                         // Slot 2: Credit.
-                        if (isUnpaidCredit) {
+                        if (pills.contains(KeyCardPill.CREDIT)) {
                             CreditBadge()
                         } else {
                             Box(Modifier.alpha(0f)) { CreditBadge() }
                         }
                         // Slot 3 (v1.0.8): 'Moved from SG' — after Credit.
-                        row.movedFromServer?.let { from ->
-                            BadgePill(
-                                text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
-                                containerColor = KhpColors.Lime, textColor = Color.Black,
-                            )
+                        if (pills.contains(KeyCardPill.MOVED_FROM)) {
+                            row.movedFromServer?.let { from ->
+                                BadgePill(
+                                    text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
+                                    containerColor = KhpColors.Lime, textColor = Color.Black,
+                                )
+                            }
+                        }
+                        // Slot 4 (v1.0.14): Disabled — grey, never red.
+                        if (pills.contains(KeyCardPill.DISABLED)) {
+                            DisabledBadge()
                         }
                     }
                 }
@@ -2428,7 +2506,7 @@ private fun KeyRowCard(
             onQr = { menuOpen = false; onQr() },
             onEdit = { menuOpen = false; onEdit() },
             onChangeServer = { menuOpen = false; onChangeServer() },
-            onToggleDisabled = { menuOpen = false; onToggleDisabled() },
+            onToggleDisabled = { onToggleDisabled() },
             onDelete = { menuOpen = false; onDelete() },
         )
     }
@@ -2493,11 +2571,43 @@ private fun CreditBadge() {
     }
 }
 
+/**
+ * v1.0.14: grey Disabled pill (slot 4 in the key-card pill row) —
+ * Option A from v1014-disabled-sample.png, the dimmed card's partner.
+ * Grey, NEVER red: red already means Delete/error in this app, so a
+ * red OFF pill would read as a problem (Option B, not chosen).
+ * Fixed grey in both themes, like the sample.
+ */
+@Composable
+private fun DisabledBadge() {
+    Box(
+        modifier = Modifier
+            .background(Color(0xFF4A504A), RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.disabled_badge),
+            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD7DCD7),
+        )
+    }
+}
+
 /** v1.0.7: the key's centered menu card — Copy / QR / Edit / Delete.
  *  v1.0.8: 'Change server' sits between Edit and Delete.
- *  v1.0.13: 'Disable key' / 'Enable key' sits between Change server and
+ *  v1.0.13: 'Disable key' / 'Enable key' sat between Change server and
  *  Delete (approved sample v1012-menu-toggle-sample.png). No switch on
- *  the card — the card-toggle design was shown and rejected. */
+ *  the card — the card-toggle design was shown and rejected.
+ *  v1.0.14 (user 2026-12-09 22:34: 'ON / OFF ခလုတ်ထား လို့ Enable /
+ *  Disable အစား'): the text row is REPLACED by an ON/OFF switch row
+ *  (sample v1014-menu-switch-sample.png) — lime track + ON when the
+ *  key is enabled, grey track + OFF when disabled. Tapping it flips
+ *  the key through the same v1.0.13 mechanism ([onToggleDisabled]);
+ *  the menu STAYS OPEN so the flip is visible in place — the switch
+ *  is driven by [isDisabled], which the Flow updates once the server
+ *  call lands (and the existing 'Key disabled' / 'Key enabled'
+ *  toast confirms it). A failed toggle leaves the switch where it
+ *  was and shows the error toast instead. The card pill + dimming +
+ *  grey dot update with the same Flow emission. */
 @Composable
 private fun KeyMenuDialog(
     displayName: String,
@@ -2531,11 +2641,36 @@ private fun KeyMenuDialog(
                 MenuRow(text = stringResource(R.string.qr_code_label), textColor = KhpColors.OnBackground, onClick = onQr)
                 MenuRow(text = stringResource(R.string.edit_key_label), textColor = KhpColors.OnBackground, onClick = onEdit)
                 MenuRow(text = stringResource(R.string.change_server_label), textColor = KhpColors.OnBackground, onClick = onChangeServer)
-                MenuRow(
-                    text = stringResource(if (isDisabled) R.string.enable_key else R.string.disable_key),
-                    textColor = KhpColors.OnBackground,
-                    onClick = onToggleDisabled,
-                )
+                // v1.0.14: ON/OFF switch row — replaces the v1.0.13
+                // 'Disable key' / 'Enable key' text row. The whole row
+                // is tappable; the Switch itself consumes its own taps,
+                // so one tap flips exactly once.
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onToggleDisabled)
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (isDisabled) R.string.key_state_off else R.string.key_state_on,
+                        ),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDisabled) KhpColors.OnSurfaceMuted else KhpColors.Lime,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Switch(
+                        checked = !isDisabled,
+                        onCheckedChange = { onToggleDisabled() },
+                        colors = SwitchDefaults.colors(
+                            checkedTrackColor = KhpColors.Lime,
+                            checkedThumbColor = Color.White,
+                            uncheckedTrackColor = Color(0xFF5A5F5A),
+                            uncheckedThumbColor = Color(0xFFC8CDC8),
+                            uncheckedBorderColor = Color.Transparent,
+                        ),
+                    )
+                }
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDelete)
             }
         }
@@ -2818,7 +2953,14 @@ private fun AddServerDialog(vm: MainViewModel, onDismiss: () -> Unit) {
  *  v1.0.13: compact so EVERYTHING fits one screen with NO scroll
  *  (sample v1013-addkey-fit-sample.png) — ~40dp preset rows, Custom GB
  *  + Custom price on ONE row, 48dp fields, tight gaps, compact
- *  checkbox rows. Nothing removed, no behaviour changed. */
+ *  checkbox rows. Nothing removed, no behaviour changed.
+ *  v1.0.14: the 48dp fields CUT OFF typed text at the bottom (a
+ *  Material3 OutlinedTextField is designed for 56dp — forcing 48dp
+ *  squeezes its label + text + padding). Fields are back to 56dp;
+ *  the screen still fits with no scroll because the gaps shrank
+ *  (6dp → 4dp), preset rows tightened (8dp → 6dp vertical padding)
+ *  and the Edit-presets button dropped to 24dp — net height is
+ *  ~6dp SHORTER than v1.0.13. Nothing removed, no behaviour changed. */
 @Composable
 private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets: () -> Unit) {
     val context = LocalContext.current
@@ -2881,11 +3023,11 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
         title = { Text(stringResource(R.string.add_key_title), fontWeight = FontWeight.Bold) },
         text = {
             Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 OutlinedTextField(
                     value = name, onValueChange = { name = it; errorRes = null },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
                     label = { Text(stringResource(R.string.key_name) + " *") },
                     placeholder = { Text(stringResource(R.string.key_name)) },
                     singleLine = true,
@@ -2904,7 +3046,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                 }
                 TextButton(
                     onClick = onEditPresets,
-                    modifier = Modifier.height(28.dp),
+                    modifier = Modifier.height(24.dp),
                     contentPadding = PaddingValues(0.dp),
                 ) {
                     Text(stringResource(R.string.edit_presets), color = KhpColors.Lime)
@@ -2916,7 +3058,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     OutlinedTextField(
                         value = customGb,
                         onValueChange = { customGb = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(48.dp).onFocusChanged { gbFocused = it.isFocused },
+                        modifier = Modifier.weight(1f).height(56.dp).onFocusChanged { gbFocused = it.isFocused },
                         label = { Text(stringResource(R.string.custom_gb)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -2925,7 +3067,7 @@ private fun AddKeyDialog(vm: MainViewModel, onDismiss: () -> Unit, onEditPresets
                     OutlinedTextField(
                         value = customPrice,
                         onValueChange = { customPrice = it.filter { c -> c.isDigit() } },
-                        modifier = Modifier.weight(1f).height(48.dp).onFocusChanged { priceFocused = it.isFocused },
+                        modifier = Modifier.weight(1f).height(56.dp).onFocusChanged { priceFocused = it.isFocused },
                         label = { Text(stringResource(R.string.custom_price)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -3027,7 +3169,10 @@ private fun DatePickerField(
     dateMs: Long?,
     enabled: Boolean,
     onDatePicked: (Long) -> Unit,
-    /** v1.0.13: 48dp field for the Add-key one-screen layout. */
+    /** v1.0.13: 48dp field for the Add-key one-screen layout.
+     *  v1.0.14: 56dp — 48dp cut off the typed date text at the
+     *  bottom (see AddKeyDialog); the one-screen fit is kept by
+     *  the tighter gaps/rows there instead. */
     compact: Boolean = false,
 ) {
     var showPicker by remember { mutableStateOf(false) }
@@ -3035,7 +3180,7 @@ private fun DatePickerField(
         value = dateMs?.let { ExpiryInput.formatDateDdMmYyyy(it) } ?: "",
         onValueChange = {},
         modifier = Modifier.fillMaxWidth()
-            .let { if (compact) it.height(48.dp) else it }
+            .let { if (compact) it.height(56.dp) else it }
             .clickable(enabled = enabled) { showPicker = true },
         label = { Text(stringResource(R.string.custom_expiry_date)) },
         placeholder = { Text("dd/mm/yyyy") },
@@ -3084,7 +3229,9 @@ private fun localMidnightOfUtcDate(utcMs: Long): Long {
 }
 
 /** v1.0.7: preset row — v1.0.13 [compact] is the Add-key one-screen
- *  layout (~40dp rows: 15sp text, 8dp vertical padding). The Edit-key
+ *  layout (~40dp rows: 15sp text, 8dp vertical padding). v1.0.14:
+ *  compact padding is 6dp (~36dp rows) to pay for the taller 56dp
+ *  text fields — the dialog still fits one screen. The Edit-key
  *  dialog keeps the roomy default. */
 @Composable
 private fun PresetRow(
@@ -3110,7 +3257,7 @@ private fun PresetRow(
             )
             .clickable(enabled = enabled, onClick = onClick)
             .alpha(if (enabled) 1f else 0.4f)
-            .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 10.dp),
+            .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -3348,18 +3495,83 @@ private fun PresetEditorDialog(vm: MainViewModel, onDismiss: () -> Unit) {
  *  with three tappable contacts — Telegram Channel @KHP_Premium_KEY,
  *  Telegram Account @KHP25, Facebook Page 'KHP Outline VPN Premium Keys'
  *  — version + the existing privacy line. NO GitHub / source-code link
- *  anywhere, and NEVER the user's real name — KHP25 only. */
+ *  anywhere, and NEVER the user's real name — KHP25 only.
+ *  v1.0.14: a compact 'Check update' pill in the empty top-right of
+ *  the title row (sample v1014-about-drawer-sample.png) — the SAME
+ *  manual check as Settings (see [manualUpdateCheckAction]): newer +
+ *  APK opens the Update dialog, newer + no APK the plain no-asset
+ *  message, up to date a short toast. The title takes the remaining
+ *  width ([Modifier.weight]), so the pill can never overlap the
+ *  title or the body below: at 390px the dialog is ~342dp wide, the
+ *  title row ~294dp, 'About' ~55dp + the pill ~115dp in EN and
+ *  ~150dp in MY — both well inside. The pill is a bordered Box,
+ *  not a Button, so no 40dp button minimum height fights the 30dp
+ *  pill height. */
 @Composable
-private fun AboutDialog(onDismiss: () -> Unit) {
+private fun AboutDialog(
+    onDismiss: () -> Unit,
+    vm: MainViewModel,
+    onUpdateAvailable: (AppUpdate.ReleaseInfo) -> Unit,
+    onUpdateNoAsset: (AppUpdate.ReleaseInfo) -> Unit,
+) {
     val context = LocalContext.current
     fun openUrl(url: String) {
         runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
     }
+    // v1.0.14: same manual-check handling as SettingsScreen — one
+    // shared mapping ([manualUpdateCheckAction]), so the two places
+    // can never drift apart.
+    var checkingUpdate by remember { mutableStateOf(false) }
+    fun checkUpdate() {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        vm.checkForUpdate(manual = true) { result ->
+            checkingUpdate = false
+            when (val action = manualUpdateCheckAction(result)) {
+                is ManualUpdateAction.ShowUpdate -> onUpdateAvailable(action.release)
+                is ManualUpdateAction.ShowNoAsset -> onUpdateNoAsset(action.release)
+                is ManualUpdateAction.ShowToast -> Toast.makeText(
+                    context,
+                    context.getString(action.resId),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                ManualUpdateAction.Silent -> Unit
+            }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.about), fontWeight = FontWeight.Bold) },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.about),
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Box(
+                    modifier = Modifier.height(30.dp)
+                        .border(1.dp, KhpColors.Lime, RoundedCornerShape(15.dp))
+                        .clickable(enabled = !checkingUpdate) { checkUpdate() }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        stringResource(R.string.update_check),
+                        color = KhpColors.Lime,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -4062,26 +4274,20 @@ private fun SettingsScreen(
                 onClick = {
                     if (checkingUpdate) return@OutlinedButton
                     checkingUpdate = true
+                    // v1.0.14: same mapping as the About dialog's pill —
+                    // [manualUpdateCheckAction] — so the two manual
+                    // checks can never drift apart.
                     vm.checkForUpdate(manual = true) { result ->
                         checkingUpdate = false
-                        when (result) {
-                            is UpdateCheckResult.Available -> onUpdateAvailable(result.release)
-                            is UpdateCheckResult.NoAsset -> onUpdateNoAsset(result.release)
-                            UpdateCheckResult.UpToDate -> Toast.makeText(
+                        when (val action = manualUpdateCheckAction(result)) {
+                            is ManualUpdateAction.ShowUpdate -> onUpdateAvailable(action.release)
+                            is ManualUpdateAction.ShowNoAsset -> onUpdateNoAsset(action.release)
+                            is ManualUpdateAction.ShowToast -> Toast.makeText(
                                 context,
-                                context.getString(R.string.update_latest),
+                                context.getString(action.resId),
                                 Toast.LENGTH_SHORT,
                             ).show()
-                            UpdateCheckResult.Offline -> Toast.makeText(
-                                context,
-                                context.getString(R.string.update_offline),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            UpdateCheckResult.Failed -> Toast.makeText(
-                                context,
-                                context.getString(R.string.update_check_failed),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            ManualUpdateAction.Silent -> Unit
                         }
                     }
                 },

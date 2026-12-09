@@ -92,6 +92,15 @@ class OutlineRepository(
 
     fun observeKeys(serverId: String): Flow<List<KeyEntity>> = db.keyDao().observeForServer(serverId)
 
+    /**
+     * v1.0.14: LIVE sales — the sales ledger as a Flow. Room re-emits
+     * on every ledger change (create / pay / delete / Don't-count
+     * toggle), so the ViewModel's totals StateFlow stays current with
+     * no manual reload. The UI reads sales ONLY through this flow
+     * (never the one-shot [getAllSales]).
+     */
+    fun observeAllSales(): Flow<List<SaleRecord>> = db.saleDao().observeAll()
+
     suspend fun getServerEntity(serverId: String): ServerEntity? = db.serverDao().getById(serverId)
 
     suspend fun getAllKeys(): List<KeyEntity> = db.keyDao().getAll()
@@ -614,6 +623,30 @@ class OutlineRepository(
         )
     }
 
+    /**
+     * v1.0.14: persist the Edit dialog's Don't-count / TG / VIBER flags
+     * on a key — and keep the sales ledger in step. Toggling
+     * Don't-count flips the flag on the key's sale rows too (the rows
+     * stay — only the flag flips), so the sale drops out of every
+     * total at once, and untoggling brings it straight back. The live
+     * sales flow re-emits on the ledger write, so no reload is needed.
+     * (The ViewModel used to do the key upsert itself; the ledger
+     * update belongs with it, so it lives here now.)
+     */
+    suspend fun updateKeyFlags(
+        serverId: String,
+        keyId: String,
+        dontCount: Boolean,
+        isTelegram: Boolean,
+        isViber: Boolean,
+    ) {
+        val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
+        db.keyDao().upsert(
+            key.copy(dontCount = dontCount, isTelegram = isTelegram, isViber = isViber),
+        )
+        db.saleDao().updateDontCountForKey(serverId, keyId, dontCount)
+    }
+
     // ---------- v1.0.8: Change server / Move key ----------
 
     /** Why a move failed before anything was created on the target. */
@@ -745,7 +778,9 @@ class OutlineRepository(
             ),
         )
         // Only now, with the target key in place, delete the source.
-        if (!deleteKey(sourceServerId, keyId)) {
+        // v1.0.14: undoSale = false — a move is never a sale change, so
+        // the moved key's sale row stays (on its original server).
+        if (!deleteKey(sourceServerId, keyId, undoSale = false)) {
             return@withContext MoveResult.DeleteFailed(created.id)
         }
         MoveResult.Success(created.id)
@@ -764,13 +799,23 @@ class OutlineRepository(
             }
         }
 
-    suspend fun deleteKey(serverId: String, keyId: String): Boolean =
+    /**
+     * Delete a key from the server AND the local cache.
+     *
+     * v1.0.14: deleting a key also undoes its sale rows ([undoSale] —
+     * the sale is removed from every total at once, user order
+     * 2026-12-09). A MOVE passes undoSale = false: a move is never a
+     * sale change, so the moved key's sale stays on its original
+     * server (where the sale happened).
+     */
+    suspend fun deleteKey(serverId: String, keyId: String, undoSale: Boolean = true): Boolean =
         withContext(Dispatchers.IO) {
             val entity = db.serverDao().getById(serverId) ?: return@withContext false
             val apiUrl = secureStore.getApiUrl(serverId) ?: return@withContext false
             try {
                 api.deleteKey(apiUrl, trustModeFor(entity), keyId)
                 db.keyDao().deleteKey(serverId, keyId)
+                if (undoSale) db.saleDao().deleteForKey(serverId, keyId)
                 true
             } catch (e: Exception) {
                 false

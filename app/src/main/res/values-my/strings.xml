@@ -288,4 +288,8 @@
     <string name="enable_key">ဖွင့်ရန်</string>
     <string name="key_disabled">သော့ ပိတ်ပြီးပါပြီ</string>
     <string name="key_enabled">သော့ ဖွင့်ပြီးပါပြီ</string>
+    <!-- v1.0.14 -->
+    <string name="disabled_badge">ပိတ်ထားသည်</string>
+    <string name="key_state_on">ဖွင့်</string>
+    <string name="key_state_off">ပိတ်</string>
 </resources>

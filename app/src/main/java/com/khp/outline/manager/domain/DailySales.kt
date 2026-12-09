@@ -230,20 +230,22 @@ data class SalesTotals(
 
 /**
  * v1.0.9 dialog header with "•" separators — one line, uniform size in
- * the UI: `Sales • 1 key • 3 M • 10000 ks` (term part omitted when zero;
- * the amount stays PLAIN, never comma-grouped, as before).
+ * the UI: `Sales   •   1 key   •   3 M   •   10000 ks` (term part omitted
+ * when zero; the amount stays PLAIN, never comma-grouped, as before).
+ * v1.0.14: the gaps around "•" are wide (three spaces each side — the
+ * user asked the parts not to bunch together).
  */
 fun totalsHeaderText(kind: String, totals: SalesTotals): String {
     val term = totals.termText()
     return buildString {
         append(kind)
-        append(" • ")
+        append("   •   ")
         append(totals.keysText())
         if (term.isNotEmpty()) {
-            append(" • ")
+            append("   •   ")
             append(term)
         }
-        append(" • ")
+        append("   •   ")
         append("${totals.totalKs} ks")
     }
 }
@@ -258,28 +260,39 @@ fun formatBigDay(dayStartMs: Long): String =
     SimpleDateFormat("MMM d", Locale.US).format(dayStartMs)
         .uppercase(Locale.US).replace(" ", "")
 
-/** One line of a v1.0.10 big dialog header: white text + lime amount. */
+/** One line of a v1.0.10 big dialog header: white label + lime values.
+ * v1.0.14: the LIME part is ALL the values (key count, term, amount) —
+ * only the date + kind label ("DEC9  -  SALES") stays white. */
 data class BigHeaderLine(val white: String, val lime: String)
 
 /**
  * v1.0.10 big dialog header: one or two lines at [fontSizeSp].
- * The amount is lime, the rest white (rendered by TotalsHeaderRow).
+ * The label is white, the values are lime (rendered by TotalsHeaderRow).
  */
 data class BigDialogHeader(val lines: List<BigHeaderLine>, val fontSizeSp: Int)
 
 /**
  * v1.0.10: the BIG dialog header — one line, bold, ALL CAPS, date first,
  * hyphen-separated, spaced-out parts:
- *   "DEC9 - SALES 2 KEYS 6 M 20000 KS"
+ *   "DEC9  -  SALES  2 KEYS  6 M  20000 KS"
  * (date, kind, key count, total months/days, total amount; a zero term
  * part is omitted, as before). Built from the same sale records the
  * dialog lists; the day-detail dialog uses kind "SALES" with its day.
  *
- * Auto-fit, calibrated to the approved sample: at 17sp the sample header
- * (32 chars) measures 339px on a 390px screen with 16px side padding
- * (342px content), so one line at 17sp fits up to 32 chars; at 14sp it
- * fits up to 38 chars (14/17 of the width). Longer than that, the header
- * splits into two lines at 17sp ("DEC9 - SALES" / "2 KEYS 6 M 20000 KS")
+ * v1.0.14: the gaps between parts are WIDE (two spaces — the user asked
+ * the parts not to bunch together; "DEC9 - SALES" became "DEC9  -  SALES"),
+ * and ALL values are lime — only the "DEC9  -  SALES" label stays white
+ * (the lime part carries keys + term + amount). Auto-fit, calibrated to
+ * the approved sample: at 17sp the sample header (32 chars) measures
+ * 339px on a 390px screen with 16px side padding (342px content), so
+ * one line at 17sp fits up to 32 chars; at 14sp it fits up to 38 chars
+ * (14/17 of the width). The lengths below are measured on the WIDE
+ * string (including the two-space gap before the values, which
+ * TotalsHeaderRow renders) — so the real Dec 9 header
+ * ("DEC9  -  SALES  5 KEYS  12 M  41000 KS", 38 chars) now renders one
+ * line at 14sp instead of 17sp: the wider gaps cost one size step, and
+ * that is the approved fallback size. Longer than 38 chars, the header
+ * splits into two lines at 17sp ("DEC9  -  SALES" / "2 KEYS  6 M  20000 KS")
  * instead of clipping or wrapping mid-part.
  */
 fun bigDialogHeader(kind: String, dayStartMs: Long, totals: SalesTotals): BigDialogHeader {
@@ -287,26 +300,40 @@ fun bigDialogHeader(kind: String, dayStartMs: Long, totals: SalesTotals): BigDia
     val keys = totals.keysText().uppercase(Locale.US)
     val term = totals.termText().uppercase(Locale.US)
     val amount = "${totals.totalKs} KS"
-    val prefix = "$date - ${kind.uppercase(Locale.US)}"
-    val rest = if (term.isEmpty()) keys else "$keys $term"
-    val oneLineWhite = "$prefix $rest"
-    val fullLength = oneLineWhite.length + 1 + amount.length
+    val prefix = "$date  -  ${kind.uppercase(Locale.US)}"
+    val values = if (term.isEmpty()) "$keys  $amount" else "$keys  $term  $amount"
+    val fullLength = prefix.length + 2 + values.length
     return when {
-        fullLength <= 32 -> BigDialogHeader(listOf(BigHeaderLine(oneLineWhite, amount)), 17)
-        fullLength <= 38 -> BigDialogHeader(listOf(BigHeaderLine(oneLineWhite, amount)), 14)
+        fullLength <= 32 -> BigDialogHeader(listOf(BigHeaderLine(prefix, values)), 17)
+        fullLength <= 38 -> BigDialogHeader(listOf(BigHeaderLine(prefix, values)), 14)
         else -> BigDialogHeader(
-            listOf(BigHeaderLine(prefix, ""), BigHeaderLine(rest, amount)),
+            listOf(BigHeaderLine(prefix, ""), BigHeaderLine("", values)),
             17,
         )
     }
 }
 
-fun summarizeSales(sales: List<SaleRecord>): SalesTotals = SalesTotals(
-    keys = sales.size,
-    totalMonths = sales.sumOf { it.termMonths ?: 0 },
-    totalDays = sales.sumOf { it.termDays ?: 0 },
-    totalKs = sales.sumOf { it.priceKs ?: 0L },
-)
+/**
+ * Totals for a list of sales (one day, one server, or one month).
+ *
+ * v1.0.14: a sale flagged dontCount NEVER counts — it is left out of
+ * every total (keys, months/days, ks). The row itself stays in the
+ * ledger (only its flag flips when the key's Don't-count box is
+ * toggled), so untoggling brings the sale back into the totals. This
+ * is the single "what counts" point: every totals surface reads
+ * through here, so a toggle drops the sale from the drawer, the
+ * Daily Sales screen + dialog, the Credit dialog and the day detail
+ * at once, with no per-screen filter.
+ */
+fun summarizeSales(sales: List<SaleRecord>): SalesTotals {
+    val counted = sales.filter { !it.dontCount }
+    return SalesTotals(
+        keys = counted.size,
+        totalMonths = counted.sumOf { it.termMonths ?: 0 },
+        totalDays = counted.sumOf { it.termDays ?: 0 },
+        totalKs = counted.sumOf { it.priceKs ?: 0L },
+    )
+}
 
 /** Sales of the current device day (the today-only summary). */
 fun salesToday(sales: List<SaleRecord>, nowMs: Long = System.currentTimeMillis()): List<SaleRecord> {

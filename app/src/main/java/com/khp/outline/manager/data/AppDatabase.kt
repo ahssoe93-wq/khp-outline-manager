@@ -31,6 +31,9 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
  * - new table `sales`: one row per recorded sale (creation, renewal, or a
  *   credit key marked Paid — the row lands on the PAYMENT day). Sales are
  *   accounting history: deleting a key does NOT delete its sale rows.
+ *   (v1.0.14: that changed — deleting a key now undoes its sale rows so
+ *   every total drops at once; see [OutlineRepository.deleteKey]. A MOVE
+ *   still never touches the sale rows.)
  *
  * The CREATE TABLE text must match Room's expected schema for [SaleRecord]
  * exactly (column types, NOT NULL, defaults) or Room refuses to open the
@@ -254,6 +257,23 @@ interface KeyDao {
 interface SaleDao {
     @Insert
     suspend fun insert(sale: SaleRecord): Long
+
+    /**
+     * v1.0.14: LIVE sales — every sale, all servers, creation order.
+     * Room re-emits on every insert / delete / update to the `sales`
+     * table, so the ViewModel's [allSales] StateFlow — and every total
+     * derived from it — stays current with no manual reload call.
+     */
+    @Query("SELECT * FROM sales ORDER BY createdAtEpochMs ASC, id ASC")
+    fun observeAll(): Flow<List<SaleRecord>>
+
+    /**
+     * v1.0.14: flip the dontCount flag on a key's sale rows (the
+     * Don't-count toggle in Edit). The rows stay in the ledger — only
+     * the flag flips — so untoggling restores the sale in the totals.
+     */
+    @Query("UPDATE sales SET dontCount = :dontCount WHERE serverId = :serverId AND keyId = :keyId")
+    suspend fun updateDontCountForKey(serverId: String, keyId: String, dontCount: Boolean)
 
     /** One day's sales for one server, in creation order (oldest first). */
     @Query(

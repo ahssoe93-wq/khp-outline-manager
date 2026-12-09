@@ -209,12 +209,48 @@ class DailySalesTest {
         val one = summarizeSales(
             listOf(sale("A", at(9, Calendar.DECEMBER, 2026, 6, 24), months = 3, price = 10_000)),
         )
-        assertEquals("Sales • 1 key • 3 M • 10000 ks", totalsHeaderText("Sales", one))
-        assertEquals("Credit • 1 key • 3 M • 10000 ks", totalsHeaderText("Credit", one))
+        // v1.0.14: wide gaps around the bullets — the parts must not bunch.
+        assertEquals("Sales   •   1 key   •   3 M   •   10000 ks", totalsHeaderText("Sales", one))
+        assertEquals("Credit   •   1 key   •   3 M   •   10000 ks", totalsHeaderText("Credit", one))
         val noTerm = summarizeSales(
             listOf(sale("D", at(9, Calendar.DECEMBER, 2026, 9, 0), price = 5_000)),
         )
-        assertEquals("Sales • 1 key • 5000 ks", totalsHeaderText("Sales", noTerm))
+        assertEquals("Sales   •   1 key   •   5000 ks", totalsHeaderText("Sales", noTerm))
+    }
+
+    @Test
+    fun totalsHeaderTextMatchesRealDec9ServerLines() {
+        // His real Dec 9 server sub-headers, from the screenshots.
+        val jp = summarizeSales(
+            listOf(
+                sale("AungZin", at(9, Calendar.DECEMBER, 2026, 12, 45), months = 2, price = 7_000, serverId = "jp"),
+                sale("MOE", at(9, Calendar.DECEMBER, 2026, 16, 52), months = 3, price = 10_000, serverId = "jp"),
+                sale("Goe", at(9, Calendar.DECEMBER, 2026, 17, 2), months = 2, price = 7_000, serverId = "jp"),
+            ),
+        )
+        assertEquals("JP-FREE   •   3 keys   •   7 M   •   24000 ks", totalsHeaderText("JP-FREE", jp))
+        val sg = summarizeSales(
+            listOf(
+                sale("HlaYe", at(9, Calendar.DECEMBER, 2026, 14, 18), months = 2, price = 7_000, serverId = "sg"),
+                sale("HeinThuAung", at(9, Calendar.DECEMBER, 2026, 17, 58), months = 3, price = 10_000, serverId = "sg"),
+            ),
+        )
+        assertEquals("SG-FREE   •   2 keys   •   5 M   •   17000 ks", totalsHeaderText("SG-FREE", sg))
+    }
+
+    @Test
+    fun summarizeSalesIgnoresDontCountSales() {
+        // v1.0.14: a sale flagged dontCount never counts — the row stays
+        // in the ledger, only its flag flips, so untoggling restores it.
+        val counted = sale("A", at(9, Calendar.DECEMBER, 2026, 6, 24), months = 2, price = 7_000)
+        val skipped = sale("B", at(9, Calendar.DECEMBER, 2026, 7, 24), months = 3, price = 10_000)
+            .copy(dontCount = true)
+        val totals = summarizeSales(listOf(counted, skipped))
+        assertEquals(1, totals.keys)
+        assertEquals(2, totals.totalMonths)
+        assertEquals(7_000L, totals.totalKs)
+        // Untoggled, the same row counts again.
+        assertEquals(2, summarizeSales(listOf(counted, skipped.copy(dontCount = false))).keys)
     }
 
     @Test
@@ -312,7 +348,7 @@ class DailySalesTest {
         )
         val totals = summarizeCredit(keys, presets)
         assertEquals(SalesTotals(keys = 2, totalMonths = 4, totalDays = 0, totalKs = 14_000), totals)
-        assertEquals("Credit • 2 keys • 4 M • 14000 ks", totalsHeaderText("Credit", totals))
+        assertEquals("Credit   •   2 keys   •   4 M   •   14000 ks", totalsHeaderText("Credit", totals))
     }
 
     @Test

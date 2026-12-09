@@ -27,6 +27,8 @@ import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageAlert
 import com.khp.outline.manager.domain.UsageRow
 import com.khp.outline.manager.domain.checkAndRecordAlerts
+import com.khp.outline.manager.domain.dayStartMs
+import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.repository.AddServerResult
 import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.repository.OutlineRepository
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,6 +88,55 @@ fun keysToDelete(selected: Set<String>, rows: List<KeyRow>): List<KeyRow> =
  *  in-memory only — a fresh launch re-checks and shows it again. */
 fun isUpdateBannerVisible(release: AppUpdate.ReleaseInfo?, dismissed: Boolean): Boolean =
     release != null && !dismissed
+
+/**
+ * v1.0.14: the visible pills on a key card, in FIXED slot order —
+ * slot 1 TG/VB, slot 2 Credit (unpaid only), slot 3 'Moved from …',
+ * slot 4 Disabled. The card renders empty slots 1–2 as invisible
+ * placeholders so the later slots stay aligned across cards (a
+ * disabled key that also has TG/VB/Credit shows its pills PLUS
+ * Disabled, in the same slots as an enabled key).
+ */
+enum class KeyCardPill { TG, VB, CREDIT, MOVED_FROM, DISABLED }
+
+/** v1.0.14: pure slot order for [keyCardPills] — the card renders this list. */
+fun keyCardPills(
+    isTelegram: Boolean,
+    isViber: Boolean,
+    isUnpaidCredit: Boolean,
+    movedFromServer: String?,
+    isDisabled: Boolean,
+): List<KeyCardPill> = buildList {
+    if (isTelegram) add(KeyCardPill.TG)
+    else if (isViber) add(KeyCardPill.VB)
+    if (isUnpaidCredit) add(KeyCardPill.CREDIT)
+    if (movedFromServer != null) add(KeyCardPill.MOVED_FROM)
+    if (isDisabled) add(KeyCardPill.DISABLED)
+}
+
+/**
+ * v1.0.14: what a MANUAL update check does with its result — shared
+ * by Settings' 'Check for update' button and the About dialog's pill,
+ * so both behave identically: a newer release with an APK opens the
+ * Update dialog, a newer release with no APK opens the plain
+ * no-asset message, up-to-date / offline / failed speak with a toast.
+ */
+sealed interface ManualUpdateAction {
+    data class ShowUpdate(val release: AppUpdate.ReleaseInfo) : ManualUpdateAction
+    data class ShowNoAsset(val release: AppUpdate.ReleaseInfo) : ManualUpdateAction
+    /** Toast string resource id. */
+    data class ShowToast(val resId: Int) : ManualUpdateAction
+    data object Silent : ManualUpdateAction
+}
+
+/** v1.0.14: pure mapping for [ManualUpdateAction] — unit-tested. */
+fun manualUpdateCheckAction(result: UpdateCheckResult): ManualUpdateAction = when (result) {
+    is UpdateCheckResult.Available -> ManualUpdateAction.ShowUpdate(result.release)
+    is UpdateCheckResult.NoAsset -> ManualUpdateAction.ShowNoAsset(result.release)
+    UpdateCheckResult.UpToDate -> ManualUpdateAction.ShowToast(R.string.update_latest)
+    UpdateCheckResult.Offline -> ManualUpdateAction.ShowToast(R.string.update_offline)
+    UpdateCheckResult.Failed -> ManualUpdateAction.ShowToast(R.string.update_check_failed)
+}
 
 /** v1.0.9: GB is provided for Add key — a preset is selected (its GB
  *  counts) or a Custom GB over 0 was typed. Name-only + no GB must not
@@ -209,13 +261,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _keysForSelected = MutableStateFlow<List<KeyRow>>(emptyList())
     val keysForSelected: StateFlow<List<KeyRow>> = _keysForSelected.asStateFlow()
 
-    /** v1.0.7: today's sales for the selected server (the today-only summary). */
-    private val _salesToday = MutableStateFlow<List<SaleRecord>>(emptyList())
-    val salesToday: StateFlow<List<SaleRecord>> = _salesToday.asStateFlow()
+    /**
+     * v1.0.14: LIVE sales — the ledger as a Room flow, so every total
+     * derived from it (drawer subtitles, Daily Sales screen + dialog,
+     * Credit dialog, day detail, main summary) updates the moment the
+     * ledger changes — key created, credit paid, key deleted,
+     * Don't-count toggled, key moved — on any open screen, with no
+     * manual reload. [repo.observeAllSales] re-emits on every ledger
+     * write; the screens' `remember(allSales)` derivations recompute
+     * from each emission.
+     *
+     * This is the COUNTED view of the ledger: a sale flagged dontCount
+     * is left out here (its row stays in Room — only the flag flips —
+     * so untoggling restores it). [summarizeSales] applies the same
+     * filter, so totals and rows can never disagree.
+     */
+    val allSales: StateFlow<List<SaleRecord>> = repo.observeAllSales()
+        .map { sales -> sales.filter { !it.dontCount } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** v1.0.7: every sale, all servers (the Daily Sales screen). */
-    private val _allSales = MutableStateFlow<List<SaleRecord>>(emptyList())
-    val allSales: StateFlow<List<SaleRecord>> = _allSales.asStateFlow()
+    /**
+     * v1.0.7: today's sales for the selected server (the today-only
+     * summary) — live, derived from [allSales], so it follows the
+     * selected server and every ledger change with no load call.
+     */
+    val salesToday: StateFlow<List<SaleRecord>> =
+        combine(allSales, _selectedServerId) { sales, serverId ->
+            if (serverId == null) emptyList()
+            else salesForDay(
+                sales.filter { it.serverId == serverId },
+                dayStartMs(System.currentTimeMillis()),
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     /** v1.0.7: live usage alerts (near limit / fast use), all servers. */
     private val _usageAlerts = MutableStateFlow<List<UsageAlert>>(emptyList())
@@ -223,14 +300,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val usageSnapshotStore by lazy { SharedPrefsUsageSnapshotStore(getApplication()) }
 
-    /** Today's sales for one server (the today-only summary). */
+    /**
+     * v1.0.14: no-op now — [salesToday] is derived live from the ledger
+     * flow, so there is nothing to load. Kept so existing call sites
+     * need no change.
+     */
     fun loadSalesToday(serverId: String) {
-        viewModelScope.launch { _salesToday.value = repo.getSalesToday(serverId) }
+        // Live: salesToday derives from repo.observeAllSales().
     }
 
-    /** Every sale, all servers (the Daily Sales screen). */
+    /**
+     * v1.0.14: no-op now — [allSales] is the live ledger flow, so there
+     * is nothing to load. Kept so existing call sites need no change.
+     */
     fun loadAllSales() {
-        viewModelScope.launch { _allSales.value = repo.getAllSales() }
+        // Live: allSales is repo.observeAllSales(), stateIn'd.
     }
 
     /**
@@ -562,7 +646,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Persist the v1.0.7 Don't-count / TG / VIBER flags on a key row. */
+    /**
+     * Persist the v1.0.7 Don't-count / TG / VIBER flags on a key row.
+     * v1.0.14: the repository flips the flag on the key's sale rows too,
+     * so the live totals drop (or return on untoggle) at once.
+     */
     private suspend fun updateKeyFlags(
         serverId: String,
         keyId: String,
@@ -570,11 +658,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         isTelegram: Boolean,
         isViber: Boolean,
     ) {
-        val app = getApplication<Application>() as App
-        val key = app.db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return
-        app.db.keyDao().upsert(
-            key.copy(dontCount = dontCount, isTelegram = isTelegram, isViber = isViber),
-        )
+        repo.updateKeyFlags(serverId, keyId, dontCount, isTelegram, isViber)
     }
 
     /**

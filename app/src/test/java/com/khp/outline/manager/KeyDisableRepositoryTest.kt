@@ -93,6 +93,15 @@ class KeyDisableRepositoryTest {
             inserted.removeAll { it.serverId == serverId && it.keyId == keyId }
         }
         override suspend fun getAll(): List<SaleRecord> = inserted.toList()
+        override fun observeAll(): Flow<List<SaleRecord>> = flowOf(inserted.toList())
+        override suspend fun updateDontCountForKey(serverId: String, keyId: String, dontCount: Boolean) {
+            for (i in inserted.indices) {
+                val sale = inserted[i]
+                if (sale.serverId == serverId && sale.keyId == keyId) {
+                    inserted[i] = sale.copy(dontCount = dontCount)
+                }
+            }
+        }
     }
 
     private class FakeAppDatabase(
