@@ -43,6 +43,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
@@ -136,9 +137,10 @@ import com.khp.outline.manager.domain.PinLock
 import com.khp.outline.manager.domain.SaleRow
 import com.khp.outline.manager.domain.SalesTotals
 import com.khp.outline.manager.domain.SsLink
+import com.khp.outline.manager.domain.BigDialogHeader
 import com.khp.outline.manager.domain.UnpaidCreditKey
+import com.khp.outline.manager.domain.bigDialogHeader
 import com.khp.outline.manager.domain.creditSaleRows
-import com.khp.outline.manager.domain.dayDetailHeaderText
 import com.khp.outline.manager.domain.groupUnpaidCredit
 import com.khp.outline.manager.domain.plainKeyName
 import com.khp.outline.manager.domain.summarizeCredit
@@ -304,6 +306,9 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     // v1.0.7: Daily Sales + Expiring soon are top-level screens from the drawer.
     var showDailySales by remember { mutableStateOf(false) }
     var showExpiringSoon by remember { mutableStateOf(false) }
+    // v1.0.10: unpaid credit gets its own screen too — the drawer keeps a
+    // single row; the day-grouped list lives on the screen.
+    var showUnpaidCredit by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<Dialog>(Dialog.None) }
     val openDrawer: () -> Unit = { scope.launch { drawerState.open() } }
     val closeDrawer: () -> Unit = { scope.launch { drawerState.close() } }
@@ -312,12 +317,13 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
     // drawer, daily sales / expiring, settings, then back to All servers.
     // It exits only at the root.
     val backBlocked = dialog != Dialog.None || drawerState.isOpen || showSettings ||
-        showDailySales || showExpiringSoon || selectedServerId != null
+        showDailySales || showExpiringSoon || showUnpaidCredit || selectedServerId != null
     BackHandler(enabled = backBlocked) {
         when {
             dialog != Dialog.None -> dialog = Dialog.None
             drawerState.isOpen -> closeDrawer()
             showExpiringSoon -> showExpiringSoon = false
+            showUnpaidCredit -> showUnpaidCredit = false
             showDailySales -> showDailySales = false
             showSettings -> showSettings = false
             selectedServerId != null -> vm.selectServer(null)
@@ -413,11 +419,10 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
                 onAllServers = { vm.selectServer(null); closeDrawer() },
                 onDailySales = { closeDrawer(); showDailySales = true },
                 onExpiringSoon = { closeDrawer(); showExpiringSoon = true },
+                onUnpaidCredit = { closeDrawer(); showUnpaidCredit = true },
                 onAbout = { closeDrawer(); dialog = Dialog.About },
                 onSettings = { closeDrawer(); showSettings = true },
                 todayTotals = todayTotals,
-                unpaidCredits = unpaidCredits,
-                onMarkPaid = { serverId, keyId -> vm.markKeyPaid(serverId, keyId) },
                 onServerMenu = { dialog = Dialog.ServerMenu(it) },
             )
         },
@@ -447,6 +452,11 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             showExpiringSoon -> ExpiringSoonScreen(
                 vm = vm,
                 onBack = { showExpiringSoon = false },
+            )
+            showUnpaidCredit -> UnpaidCreditScreen(
+                unpaidCredits = unpaidCredits,
+                onMarkPaid = { serverId, keyId -> vm.markKeyPaid(serverId, keyId) },
+                onBack = { showUnpaidCredit = false },
             )
             selectedServerId == null -> ServersScreen(
                 vm = vm,
@@ -628,11 +638,10 @@ private fun DrawerContent(
     onAllServers: () -> Unit,
     onDailySales: () -> Unit,
     onExpiringSoon: () -> Unit,
+    onUnpaidCredit: () -> Unit,
     onAbout: () -> Unit,
     onSettings: () -> Unit,
     todayTotals: SalesTotals,
-    unpaidCredits: List<UnpaidCreditKey>,
-    onMarkPaid: (String, String) -> Unit,
     onServerMenu: (String) -> Unit,
 ) {
     // v1.0.7: pinned servers stay at the TOP of the drawer list.
@@ -642,8 +651,6 @@ private fun DrawerContent(
                 .thenBy { it.displayName.lowercase() },
         )
     }
-    // v1.0.9: unpaid credit keys grouped by issue day (Unknown date last).
-    val creditGroups = remember(unpaidCredits) { groupUnpaidCredit(unpaidCredits) }
     ModalDrawerSheet(drawerContainerColor = KhpColors.Background) {
         Text(
             text = stringResource(R.string.app_name),
@@ -743,59 +750,16 @@ private fun DrawerContent(
                 )
             }
         }
-        // v1.0.9: CREDITS - UNPAID YET — unpaid credit keys grouped by issue
-        // day (Unknown date last), each row with a Paid button. Tapping Paid
-        // records the sale on the payment day and the row leaves the list.
-        if (creditGroups.isNotEmpty()) {
-            Column(
-                modifier = Modifier.fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 6.dp)
-                    .verticalScroll(rememberScrollState())
-                    .weight(1f, fill = false),
-            ) {
-                Text(
-                    text = stringResource(R.string.credits_unpaid_yet),
-                    fontSize = 14.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
-                )
-                Spacer(Modifier.height(6.dp))
-                creditGroups.forEach { group ->
-                    Text(
-                        text = group.dayStartMs?.let { formatDayLabel(it) }
-                            ?: stringResource(R.string.unknown_date),
-                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                        color = KhpColors.OnSurfaceMuted,
-                    )
-                    group.keys.forEach { key ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = plainKeyName(key.name),
-                                fontSize = 14.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis, softWrap = false,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = if (key.priceKs != null) "${key.priceKs} ks" else "",
-                                fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Button(
-                                onClick = { onMarkPaid(key.serverId, key.keyId) },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = KhpColors.Lime, contentColor = Color.Black,
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
-                            ) {
-                                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                }
-            }
+        // v1.0.10: single drawer row — the day-grouped unpaid-credit list
+        // with Paid buttons lives on its own screen now (a long inline
+        // list in the menu looked childish).
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onUnpaidCredit).padding(horizontal = 28.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
+            Spacer(Modifier.width(12.dp))
+            Text(text = stringResource(R.string.credits_unpaid_yet), fontSize = 16.sp)
         }
         Row(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onExpiringSoon).padding(horizontal = 28.dp, vertical = 14.dp),
@@ -1235,6 +1199,83 @@ private fun ExpiringSoonScreen(vm: MainViewModel, onBack: () -> Unit) {
     }
 }
 
+// v1.0.10: unpaid credit keys get their own screen — the drawer keeps a
+// single row; the day-grouped list (newest first, Unknown date last) with
+// a Paid button per key lives here. Tapping Paid records the sale on the
+// payment day and the row leaves the list (same flow as v1.0.9 inline).
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UnpaidCreditScreen(
+    unpaidCredits: List<UnpaidCreditKey>,
+    onMarkPaid: (String, String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val creditGroups = remember(unpaidCredits) { groupUnpaidCredit(unpaidCredits) }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.credits_unpaid_yet), fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, contentDescription = null) }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = KhpColors.Background),
+            )
+        },
+    ) { padding ->
+        if (creditGroups.isEmpty()) {
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                EmptyState(R.string.no_credit_waiting, null)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                item { Spacer(Modifier.height(4.dp)) }
+                creditGroups.forEach { group ->
+                    item {
+                        Text(
+                            text = group.dayStartMs?.let { formatDayLabel(it) }
+                                ?: stringResource(R.string.unknown_date),
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                    items(group.keys, key = { it.serverId + "/" + it.keyId }) { key ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = plainKeyName(key.name),
+                                fontSize = 14.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, softWrap = false,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (key.priceKs != null) "${key.priceKs} ks" else "",
+                                fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onMarkPaid(key.serverId, key.keyId) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = KhpColors.Lime, contentColor = Color.Black,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(stringResource(R.string.paid), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(8.dp)) }
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ keys ----
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1539,7 +1580,14 @@ private fun KeysScreen(
     // v1.0.9: the Credit dialog opens even when empty, to show
     // "No credit waiting" instead of nothing happening.
     if (showCreditDialog) {
+        // v1.0.10: the Credit header date is the newest pending key's
+        // issue day (today when no key carries a creation time).
+        val creditDay = remember(pendingCreditKeys) {
+            pendingCreditKeys.mapNotNull { it.createdAtEpochMs }.maxOrNull()
+                ?.let { dayStartMs(it) } ?: dayStartMs(System.currentTimeMillis())
+        }
         CreditDetailDialog(
+            dayStartMs = creditDay,
             rows = creditRows,
             totals = creditTotals,
             onMarkPaid = { row -> vm.markKeyPaid(row.serverId, row.keyId) },
@@ -1635,75 +1683,79 @@ private fun SortBox(
 }
 
 /**
- * v1.0.9: the aligned dialog header (approved sample
- * v109-dialogs-sample.png) — ONE line, UNIFORM size for every part,
- * "•" separators: kind bold white, keys grey, term white, amount lime
- * bold. The header text comes from [totalsHeaderText] /
- * [dayDetailHeaderText]; a long header shrinks a touch so it stays on
- * one line instead of wrapping.
+ * v1.0.10: the BIG dialog header (approved sample
+ * v109-sales-big-sample.png) — ONE line, bold, ALL CAPS, date first:
+ * "DEC9 - SALES 2 KEYS 6 M 20000 KS" — amount lime, the rest white
+ * (KhpColors.OnBackground, white in the dark theme). The header comes
+ * from [bigDialogHeader]: a long header arrives already shrunk to 14sp,
+ * or split into two lines, so it never clips or wraps mid-part.
  */
 @Composable
-private fun TotalsHeaderRow(headerText: String) {
-    val size = if (headerText.length > 32) 14.sp else 16.sp
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        val parts = headerText.split(" • ")
-        parts.forEachIndexed { index, part ->
-            if (index > 0) {
-                Text(" • ", fontSize = size, color = KhpColors.OnSurfaceMuted, maxLines = 1, softWrap = false)
+private fun TotalsHeaderRow(header: BigDialogHeader) {
+    Column {
+        header.lines.forEach { line ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = line.white, fontSize = header.fontSizeSp.sp,
+                    fontWeight = FontWeight.Bold, color = KhpColors.OnBackground,
+                    maxLines = 1, softWrap = false,
+                )
+                if (line.lime.isNotEmpty()) {
+                    Text(
+                        text = " ${line.lime}", fontSize = header.fontSizeSp.sp,
+                        fontWeight = FontWeight.Bold, color = KhpColors.Lime,
+                        maxLines = 1, softWrap = false,
+                    )
+                }
             }
-            val (color, bold) = when {
-                index == 0 -> KhpColors.OnBackground to true
-                index == parts.lastIndex -> KhpColors.Lime to true
-                index == 1 -> KhpColors.OnSurfaceMuted to false
-                else -> KhpColors.OnBackground to false
-            }
-            Text(
-                text = part, fontSize = size, color = color,
-                fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-                maxLines = 1, softWrap = false,
-            )
         }
     }
 }
 
 /**
- * v1.0.9: ONE aligned sales row (sample layout) — 12sp, FIXED columns:
- * name left (ellipsis), created time on ONE line, term right-aligned,
- * "=" fixed, amount digits right-aligned, "ks" fixed. An optional
- * [trailing] slot (the Credit Paid button) sits at the right end. A
- * Paid marker note ([SaleRow.paidNote]) prints as a second line.
+ * v1.0.10: ONE sales row (approved sample v109-sales-big-sample.png) —
+ * 13sp, ALL WHITE (no grey anywhere — grey is unreadable): name bold,
+ * time / term / price regular. No "=" anywhere; the term is always
+ * "3 M" (number, space, letter) and the price is "10000ks" (no space
+ * before "ks"). Columns are proportional to the sample (390px dialog,
+ * 16px padding — 342px content): name ~118, time ~76, term ~52,
+ * price ~96, so they spread across the full dialog width at any size.
+ * With a [trailing] slot (the Credit Paid button) the columns shift
+ * left to clear the pill, as in the sample (name ~70, time ~66,
+ * term ~40, price ~82 of the width left of the pill). A Paid marker
+ * note ([SaleRow.paidNote]) prints as a second line.
  */
 @Composable
 private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = null) {
+    // v1.0.10: white-on-dark everywhere in the row — OnBackground is
+    // white in the dark theme (and stays readable in light mode).
+    val nameWeight = if (trailing == null) 118f else 70f
+    val timeWeight = if (trailing == null) 76f else 66f
+    val termWeight = if (trailing == null) 52f else 40f
+    val priceWeight = if (trailing == null) 96f else 82f
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "${row.number}. ${row.name}",
-                fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
-                modifier = Modifier.weight(1f),
+                fontSize = 13.sp, fontWeight = FontWeight.Bold, color = KhpColors.OnBackground,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false,
+                modifier = Modifier.weight(nameWeight),
             )
             Text(
-                text = row.createdTimeText, fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
+                text = row.createdTimeText, fontSize = 13.sp, color = KhpColors.OnBackground,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.weight(timeWeight),
+            )
+            Text(
+                text = row.termText, fontSize = 13.sp, color = KhpColors.OnBackground,
                 maxLines = 1, softWrap = false, textAlign = TextAlign.End,
-                modifier = Modifier.width(64.dp),
+                modifier = Modifier.weight(termWeight),
             )
             Text(
-                text = row.termText, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                text = if (row.priceKs != null) "${row.priceKs}ks" else "",
+                fontSize = 13.sp, color = KhpColors.OnBackground,
                 maxLines = 1, softWrap = false, textAlign = TextAlign.End,
-                modifier = Modifier.width(44.dp),
-            )
-            Text(
-                text = "=", fontSize = 12.sp, color = KhpColors.OnSurfaceMuted,
-                textAlign = TextAlign.Center, modifier = Modifier.width(14.dp),
-            )
-            Text(
-                text = if (row.priceKs != null) "${row.priceKs}" else "",
-                fontSize = 12.sp, maxLines = 1, softWrap = false, textAlign = TextAlign.End,
-                modifier = Modifier.width(52.dp),
-            )
-            Text(
-                text = if (row.priceKs != null) "ks" else "",
-                fontSize = 12.sp, modifier = Modifier.width(20.dp),
+                modifier = Modifier.weight(priceWeight),
             )
             trailing?.invoke()
         }
@@ -1717,10 +1769,11 @@ private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = n
 }
 
 /**
- * v1.0.9: tap Sales -> per-key rows in CREATION order, numbered from 1,
- * in the approved sample layout: nearly full-width dialog (8px margins),
- * 12sp rows, fixed columns, plain names (no `_Exp_` suffix), one-line
- * header with "•" separators. A next-day Paid credit sale carries its
+ * v1.0.10: tap Sales -> per-key rows in CREATION order, numbered from 1,
+ * in the approved sample layout (v109-sales-big-sample.png): nearly
+ * full-width dialog (8px margins), 13sp all-white rows, plain names (no
+ * `_Exp_` suffix), one-line BIG header ("DEC9 - SALES 2 KEYS 6 M
+ * 20000 KS"). A next-day Paid credit sale carries its
  * "Dec 9 --> Dec 11 ( Paid )" note as a second line. Empty: centered
  * "No sales yet today".
  */
@@ -1732,11 +1785,17 @@ private fun SalesDetailDialog(
 ) {
     val rows = remember(sales, keyCreatedAt) { saleRows(sales, keyCreatedAt) }
     val totals = remember(sales) { summarizeSales(sales) }
+    // v1.0.10: the header date is the sales' own day (today), so the
+    // header is built from the same records the dialog lists.
+    val day = remember(sales) {
+        sales.firstOrNull()?.let { dayStartMs(it.createdAtEpochMs) }
+            ?: dayStartMs(System.currentTimeMillis())
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
         properties = DialogProperties(usePlatformDefaultWidth = false),
-        title = { TotalsHeaderRow(totalsHeaderText("Sales", totals)) },
+        title = { TotalsHeaderRow(bigDialogHeader("Sales", day, totals)) },
         text = {
             if (rows.isEmpty()) {
                 Box(
@@ -1764,11 +1823,10 @@ private fun SalesDetailDialog(
 }
 
 /**
- * v1.0.9: one day's detail — the same aligned treatment as the Sales
- * dialog: nearly full-width, one-line header ("Dec 9 • 2 keys • 4 M •
- * 14000 ks" — the year is dropped when the full header would wrap),
- * per-server sub-headers that fit inside the dialog, fixed-column rows
- * with plain names and the time on one line.
+ * v1.0.10: one day's detail — the same BIG header as the Sales dialog
+ * ("DEC9 - SALES 2 KEYS 4 M 14000 KS", per-day totals), nearly
+ * full-width, per-server sub-headers that fit inside the dialog, and
+ * 13sp all-white rows with plain names and the time on one line.
  */
 @Composable
 private fun DayDetailDialog(
@@ -1787,7 +1845,7 @@ private fun DayDetailDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
         properties = DialogProperties(usePlatformDefaultWidth = false),
-        title = { TotalsHeaderRow(dayDetailHeaderText(dayStartMs, totals)) },
+        title = { TotalsHeaderRow(bigDialogHeader("Sales", dayStartMs, totals)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1812,11 +1870,14 @@ private fun DayDetailDialog(
     )
 }
 
-/** v1.0.9: tap Credit -> the SAME rows as Sales (name, created time,
- *  term WITHOUT parentheses, price) plus a Paid button; the header
- *  carries the same totals line as Sales. Empty: "No credit waiting". */
+/** v1.0.10: tap Credit -> the SAME rows as Sales (name, created time,
+ *  term "3 M", price "10000ks") plus a Paid button, under the same BIG
+ *  header ("DEC9 - CREDIT 1 KEY 3 M 10000 KS"). [dayStartMs] is the
+ *  newest pending key's issue day (the caller computes it — the rows
+ *  carry no date). Empty: "No credit waiting". */
 @Composable
 private fun CreditDetailDialog(
+    dayStartMs: Long,
     rows: List<SaleRow>,
     totals: SalesTotals,
     onMarkPaid: (SaleRow) -> Unit,
@@ -1826,7 +1887,7 @@ private fun CreditDetailDialog(
         onDismissRequest = onDismiss,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
         properties = DialogProperties(usePlatformDefaultWidth = false),
-        title = { TotalsHeaderRow(totalsHeaderText("Credit", totals)) },
+        title = { TotalsHeaderRow(bigDialogHeader("Credit", dayStartMs, totals)) },
         text = {
             if (rows.isEmpty()) {
                 Box(

@@ -260,7 +260,7 @@
     <string name="qr_code_label">QR Code</string>
     <string name="edit_key_label">သော့ ပြင်ရန်</string>
     <string name="change_server_label">ဆာဗာ ပြောင်းရန်</string>
-    <string name="credits_unpaid_yet">အကြွေး - မပေးရသေး</string>
+    <string name="credits_unpaid_yet">Credit ( Unpaid yet )</string>
     <string name="unknown_date">ရက် မသိပါ</string>
     <string name="no_sales_today">ဒီနေ့ ရောင်းရငွေ မရှိသေးပါ</string>
     <string name="no_credit_waiting">စောင့်နေတဲ့ အကြွေး မရှိပါ</string>

@@ -525,7 +525,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     expiresAtEpochMs = expiresAtEpochMs,
                 )
                 if (markPaid && row.paidAtEpochMs == null) {
-                    repo.markKeyPaidAndRecordSale(serverId, row.keyId)
+                    // v1.0.10: pass the presets so the paid sale carries
+                    // its term (price match) even for a key restored from
+                    // a pre-v1.0.9 backup with no creation time.
+                    repo.markKeyPaidAndRecordSale(serverId, row.keyId, _presets.value)
                 }
             }
             loadSalesToday(serverId)
@@ -563,7 +566,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun markKeyPaid(serverId: String, keyId: String) {
         viewModelScope.launch {
-            repo.markKeyPaidAndRecordSale(serverId, keyId)
+            // v1.0.10: pass the presets so the paid sale carries its term
+            // (price match) even for a key restored from a pre-v1.0.9
+            // backup with no creation time.
+            repo.markKeyPaidAndRecordSale(serverId, keyId, _presets.value)
             loadSalesToday(serverId)
             // v1.0.9: the drawer totals line + unpaid-credit section read
             // all sales, so they refresh too when a credit is paid.

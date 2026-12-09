@@ -466,8 +466,18 @@ class OutlineRepository(
      * when the key is missing / already paid / dontCount. Prefer this over
      * calling [markKeyPaid] + [recordSaleForKey] separately — the two
      * writes belong together.
+     *
+     * v1.0.10: [presets] is the user's preset list — the sale term is
+     * derived from it (price match first, then GB match), so a paid
+     * credit key carries its "3 M" even when the key was restored from
+     * a pre-v1.0.9 backup with a null creation time (the old
+     * expiry-minus-createdAt fallback could not derive a term then).
      */
-    suspend fun markKeyPaidAndRecordSale(serverId: String, keyId: String): Long? {
+    suspend fun markKeyPaidAndRecordSale(
+        serverId: String,
+        keyId: String,
+        presets: List<KeyPreset> = emptyList(),
+    ): Long? {
         val key = db.keyDao().getForServer(serverId).firstOrNull { it.keyId == keyId } ?: return null
         if (key.paidAtEpochMs != null) return null
         val paidAt = System.currentTimeMillis()
@@ -477,6 +487,7 @@ class OutlineRepository(
             keyId = keyId,
             isCredit = true,
             paidAtEpochMs = paidAt,
+            presets = presets,
             saleTimeMs = paidAt,
         )
     }

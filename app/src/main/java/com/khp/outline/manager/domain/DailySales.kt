@@ -10,7 +10,7 @@ import java.util.Locale
  *
  * The Sales detail dialog shows PER-KEY rows in CREATION order, numbered
  * from 1 (first-issued = 1), with a header totals line:
- *   `Sales  5 keys  7 M + 95D  43000 ks`
+ *   `Sales  5 keys  7 M + 95 D  43000 ks`
  * (total keys, total months + total days, total ks — the bottom Total row
  * is gone). The word 'Custom' is NEVER shown: a key shows its preset
  * months when it matches (1M/2M/3M), else its assigned days (`95 D`).
@@ -158,7 +158,7 @@ data class SaleRow(
     val name: String,
     /** "07:00 PM" — the sale (creation / renewal / payment) time. */
     val createdTimeText: String,
-    /** "1M" / "95 D" / "" (empty = no term, price only). */
+    /** "1 M" / "95 D" / "" (empty = no term, price only). */
     val termText: String,
     val priceKs: Long?,
     /** v1.0.9: server/key of the row (for the Paid action on credit rows). */
@@ -185,7 +185,7 @@ fun saleRows(
                 name = plainKeyName(sale.keyName),
                 createdTimeText = formatTime12h(sale.createdAtEpochMs),
                 termText = when {
-                    sale.termMonths != null -> "${sale.termMonths}M"
+                    sale.termMonths != null -> "${sale.termMonths} M"
                     sale.termDays != null -> "${sale.termDays} D"
                     else -> ""
                 },
@@ -203,11 +203,11 @@ data class SalesTotals(
     val totalDays: Int,
     val totalKs: Long,
 ) {
-    /** "7 M + 95D" / "7 M" / "95D" / "" — a part is omitted when zero. */
+    /** "7 M + 95 D" / "7 M" / "95 D" / "" — a part is omitted when zero. */
     fun termText(): String = when {
-        totalMonths > 0 && totalDays > 0 -> "$totalMonths M + ${totalDays}D"
+        totalMonths > 0 && totalDays > 0 -> "$totalMonths M + ${totalDays} D"
         totalMonths > 0 -> "$totalMonths M"
-        totalDays > 0 -> "${totalDays}D"
+        totalDays > 0 -> "${totalDays} D"
         else -> ""
     }
 
@@ -248,16 +248,57 @@ fun totalsHeaderText(kind: String, totals: SalesTotals): String {
     }
 }
 
+// ---------------------------------------------------- v1.0.10 big headers ---
+
 /**
- * v1.0.9 day-detail dialog header: `Dec 9, 2026 • 2 keys • 4 M • 14000 ks`.
- * When the full header would be too long for one line (over 34 chars)
- * the year is dropped — `Dec 9 • 2 keys • 4 M • 14000 ks` — rather than
- * wrapping or clipping.
+ * v1.0.10: "DEC9" — the big dialog header date: English month
+ * abbreviation + day, uppercased, no year, no space.
  */
-fun dayDetailHeaderText(dayStartMs: Long, totals: SalesTotals): String {
-    val withYear = totalsHeaderText(formatDayLabel(dayStartMs), totals)
-    if (withYear.length <= 34) return withYear
-    return totalsHeaderText(formatShortDay(dayStartMs), totals)
+fun formatBigDay(dayStartMs: Long): String =
+    SimpleDateFormat("MMM d", Locale.US).format(dayStartMs)
+        .uppercase(Locale.US).replace(" ", "")
+
+/** One line of a v1.0.10 big dialog header: white text + lime amount. */
+data class BigHeaderLine(val white: String, val lime: String)
+
+/**
+ * v1.0.10 big dialog header: one or two lines at [fontSizeSp].
+ * The amount is lime, the rest white (rendered by TotalsHeaderRow).
+ */
+data class BigDialogHeader(val lines: List<BigHeaderLine>, val fontSizeSp: Int)
+
+/**
+ * v1.0.10: the BIG dialog header — one line, bold, ALL CAPS, date first,
+ * hyphen-separated, spaced-out parts:
+ *   "DEC9 - SALES 2 KEYS 6 M 20000 KS"
+ * (date, kind, key count, total months/days, total amount; a zero term
+ * part is omitted, as before). Built from the same sale records the
+ * dialog lists; the day-detail dialog uses kind "SALES" with its day.
+ *
+ * Auto-fit, calibrated to the approved sample: at 17sp the sample header
+ * (32 chars) measures 339px on a 390px screen with 16px side padding
+ * (342px content), so one line at 17sp fits up to 32 chars; at 14sp it
+ * fits up to 38 chars (14/17 of the width). Longer than that, the header
+ * splits into two lines at 17sp ("DEC9 - SALES" / "2 KEYS 6 M 20000 KS")
+ * instead of clipping or wrapping mid-part.
+ */
+fun bigDialogHeader(kind: String, dayStartMs: Long, totals: SalesTotals): BigDialogHeader {
+    val date = formatBigDay(dayStartMs)
+    val keys = totals.keysText().uppercase(Locale.US)
+    val term = totals.termText().uppercase(Locale.US)
+    val amount = "${totals.totalKs} KS"
+    val prefix = "$date - ${kind.uppercase(Locale.US)}"
+    val rest = if (term.isEmpty()) keys else "$keys $term"
+    val oneLineWhite = "$prefix $rest"
+    val fullLength = oneLineWhite.length + 1 + amount.length
+    return when {
+        fullLength <= 32 -> BigDialogHeader(listOf(BigHeaderLine(oneLineWhite, amount)), 17)
+        fullLength <= 38 -> BigDialogHeader(listOf(BigHeaderLine(oneLineWhite, amount)), 14)
+        else -> BigDialogHeader(
+            listOf(BigHeaderLine(prefix, ""), BigHeaderLine(rest, amount)),
+            17,
+        )
+    }
 }
 
 fun summarizeSales(sales: List<SaleRecord>): SalesTotals = SalesTotals(
@@ -347,11 +388,11 @@ fun groupUnpaidCredit(keys: List<UnpaidCreditKey>): List<CreditDayGroup> {
     return if (unknown.isEmpty()) dated else dated + CreditDayGroup(null, unknown)
 }
 
-/** Term text for one unpaid credit key — "3M" / "95 D" / "" (never "( 3M )"). */
+/** Term text for one unpaid credit key — "3 M" / "95 D" / "" (never "( 3M )"). */
 private fun creditTermText(key: UnpaidCreditKey, presets: List<KeyPreset>): String {
     val term = deriveTerm(key.priceKs, key.dataLimitBytes, key.expiresAtEpochMs, key.createdAtEpochMs, presets)
     return when {
-        term.months != null -> "${term.months}M"
+        term.months != null -> "${term.months} M"
         term.days != null -> "${term.days} D"
         else -> ""
     }

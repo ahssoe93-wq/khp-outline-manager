@@ -260,7 +260,7 @@
     <string name="qr_code_label">QR Code</string>
     <string name="edit_key_label">Edit Key</string>
     <string name="change_server_label">Change Server</string>
-    <string name="credits_unpaid_yet">Credits - Unpaid Yet</string>
+    <string name="credits_unpaid_yet">Credit ( Unpaid yet )</string>
     <string name="unknown_date">Unknown date</string>
     <string name="no_sales_today">No sales yet today</string>
     <string name="no_credit_waiting">No credit waiting</string>

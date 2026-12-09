@@ -6,7 +6,6 @@ import com.khp.outline.manager.domain.SaleTerm
 import com.khp.outline.manager.domain.SalesTotals
 import com.khp.outline.manager.domain.closedDays
 import com.khp.outline.manager.domain.creditSaleRows
-import com.khp.outline.manager.domain.dayDetailHeaderText
 import com.khp.outline.manager.domain.deriveTerm
 import com.khp.outline.manager.domain.formatDayLabel
 import com.khp.outline.manager.domain.formatMonthLabel
@@ -115,9 +114,9 @@ class DailySalesTest {
     fun rowTermTextNeverSaysCustom() {
         val rows = saleRows(sampleDay())
         assertEquals("95 D", rows[0].termText)
-        assertEquals("1M", rows[1].termText)
-        assertEquals("2M", rows[2].termText)
-        assertEquals("3M", rows[4].termText)
+        assertEquals("1 M", rows[1].termText)
+        assertEquals("2 M", rows[2].termText)
+        assertEquals("3 M", rows[4].termText)
         assertTrue(rows.none { it.termText.contains("Custom", ignoreCase = true) })
     }
 
@@ -131,9 +130,9 @@ class DailySalesTest {
     @Test
     fun headerTotalsMatchSample() {
         val totals = summarizeSales(sampleDay())
-        assertEquals("Sales 5 keys 7 M + 95D 43000 ks", totals.headerText())
+        assertEquals("Sales 5 keys 7 M + 95 D 43000 ks", totals.headerText())
         assertEquals("5 keys", totals.keysText())
-        assertEquals("7 M + 95D", totals.termText())
+        assertEquals("7 M + 95 D", totals.termText())
         assertEquals("43,000 ks", totals.amountText())
     }
 
@@ -150,7 +149,7 @@ class DailySalesTest {
         val daysOnly = summarizeSales(
             listOf(sale("C", at(9, Calendar.DECEMBER, 2026, 9, 0), days = 95, price = 12_000)),
         )
-        assertEquals("Sales 1 key 95D 12000 ks", daysOnly.headerText())
+        assertEquals("Sales 1 key 95 D 12000 ks", daysOnly.headerText())
 
         val noTerm = summarizeSales(
             listOf(sale("D", at(9, Calendar.DECEMBER, 2026, 9, 0), price = 5_000)),
@@ -216,23 +215,6 @@ class DailySalesTest {
             listOf(sale("D", at(9, Calendar.DECEMBER, 2026, 9, 0), price = 5_000)),
         )
         assertEquals("Sales • 1 key • 5000 ks", totalsHeaderText("Sales", noTerm))
-    }
-
-    @Test
-    fun dayDetailHeaderDropsYearWhenTooLong() {
-        // His Dec 9 screenshot: 2 keys, 4 M, 14,000 ks — the full header
-        // (37 chars) would wrap, so the year is dropped.
-        val dec9 = SalesTotals(keys = 2, totalMonths = 4, totalDays = 0, totalKs = 14_000)
-        assertEquals(
-            "Dec 9 • 2 keys • 4 M • 14000 ks",
-            dayDetailHeaderText(at(9, Calendar.DECEMBER, 2026, 0, 0), dec9),
-        )
-        // A short header keeps the year.
-        val one = SalesTotals(keys = 1, totalMonths = 0, totalDays = 0, totalKs = 4_000)
-        assertEquals(
-            "Dec 9, 2026 • 1 key • 4000 ks",
-            dayDetailHeaderText(at(9, Calendar.DECEMBER, 2026, 0, 0), one),
-        )
     }
 
     @Test
@@ -314,7 +296,7 @@ class DailySalesTest {
         assertEquals(listOf(1, 2), rows.map { it.number })
         assertEquals("aaa-JP", rows[0].name)
         assertEquals("06:24 AM", rows[0].createdTimeText)
-        assertEquals("3M", rows[0].termText)
+        assertEquals("3 M", rows[0].termText)
         assertTrue(rows.none { it.termText.contains("(") || it.termText.contains(")") })
         assertEquals(10_000L, rows[0].priceKs)
         // A key with no creation time has no time and sorts last.
