@@ -33,7 +33,7 @@ class TelegramSenderTest {
     @Test
     fun sendDocumentOkReturnsTrue() {
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"result":{}}"""))
-        assertTrue(TelegramSender.sendDocument("TOKEN123", "111", bytes, "outline_SG_2026-12-09_21-00.json", "💜SG_2026-12-09_21-00", baseUrl))
+        assertTrue(TelegramSender.sendDocument("TOKEN123", "111", bytes, "outline_SG_2026-12-09_21-00.json", "🤎SG_2026-12-09_21-00", baseUrl))
         val req = server.takeRequest()
         assertEquals("/botTOKEN123/sendDocument", req.path)
         assertTrue(req.getHeader("Content-Type")!!.startsWith("multipart/form-data; boundary="))
@@ -41,7 +41,7 @@ class TelegramSenderTest {
         assertTrue(body.contains("name=\"chat_id\""))
         assertTrue(body.contains("111"))
         assertTrue(body.contains("name=\"caption\""))
-        assertTrue(body.contains("💜SG_2026-12-09_21-00"))
+        assertTrue(body.contains("🤎SG_2026-12-09_21-00"))
         assertTrue(body.contains("filename=\"outline_SG_2026-12-09_21-00.json\""))
         assertTrue(body.contains("""{"version":2,"servers":[]}"""))
     }

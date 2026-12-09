@@ -10,6 +10,7 @@ import com.khp.outline.manager.data.MIGRATION_1_2
 import com.khp.outline.manager.data.MIGRATION_2_3
 import com.khp.outline.manager.data.MIGRATION_3_4
 import com.khp.outline.manager.data.SecureStore
+import com.khp.outline.manager.domain.SharedPrefsRecentUseStore
 import com.khp.outline.manager.repository.OutlineRepository
 
 class App : Application() {
@@ -24,7 +25,11 @@ class App : Application() {
             .build()
     }
 
-    val repository: OutlineRepository by lazy { OutlineRepository(api, db, secureStore) }
+    // v1.0.11: the recently-used dot baselines live in SharedPreferences
+    // (survives app updates); the repository default is in-memory only.
+    val repository: OutlineRepository by lazy {
+        OutlineRepository(api, db, secureStore, SharedPrefsRecentUseStore(this))
+    }
 
     override fun onCreate() {
         super.onCreate()

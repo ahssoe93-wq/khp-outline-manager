@@ -10,8 +10,10 @@ import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.SecureStore
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.domain.AutoName
+import com.khp.outline.manager.domain.InMemoryRecentUseStore
 import com.khp.outline.manager.domain.KeyPreset
 import com.khp.outline.manager.domain.MoveKey
+import com.khp.outline.manager.domain.RecentUseStore
 import com.khp.outline.manager.domain.RestorePlan
 import com.khp.outline.manager.domain.SsLink
 import com.khp.outline.manager.domain.UsageFormat
@@ -19,6 +21,8 @@ import com.khp.outline.manager.domain.closedDays
 import com.khp.outline.manager.domain.dayEndMs
 import com.khp.outline.manager.domain.dayStartMs
 import com.khp.outline.manager.domain.deriveTerm
+import com.khp.outline.manager.domain.recordRecentUse
+import com.khp.outline.manager.domain.recentUseKey
 import com.khp.outline.manager.domain.salesForDay
 import com.khp.outline.manager.domain.salesToday
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +52,8 @@ data class KeyRow(
     val paidAtEpochMs: Long? = null,
     /** v1.0.8: source server display name when this key was moved here (null = never moved). */
     val movedFromServer: String? = null,
+    /** v1.0.11: usage grew since the last refresh (status dot: green = recently used). */
+    val recentlyUsed: Boolean = false,
 ) {
     val isExpired: Boolean get() = expiresAtEpochMs != null && expiresAtEpochMs < System.currentTimeMillis()
     /** Counts as a paid sale: has a price and is not an unpaid credit key. */
@@ -74,6 +80,8 @@ class OutlineRepository(
     private val api: OutlineApi,
     private val db: AppDatabase,
     private val secureStore: SecureStore,
+    /** v1.0.11: last-seen traffic baselines for the recently-used dot. */
+    private val recentUseStore: RecentUseStore = InMemoryRecentUseStore(),
 ) {
 
     fun observeServers(): Flow<List<ServerEntity>> = db.serverDao().observeAll()
@@ -113,6 +121,8 @@ class OutlineRepository(
         priceKs = key.priceKs,
         paidAtEpochMs = key.paidAtEpochMs,
         movedFromServer = key.movedFromServer,
+        // v1.0.11: green dot = usage grew since the last refresh.
+        recentlyUsed = recentUseStore.get(recentUseKey(entity.id, key.keyId))?.recentlyUsed ?: false,
     )
 
     /** The display row for one key (for Create & Copy after a create). */
@@ -247,6 +257,16 @@ class OutlineRepository(
             }
             val remoteKeys = api.getKeys(apiUrl, mode)
             val transfer = api.getTransfer(apiUrl, mode) // empty map on failure, by design
+            // v1.0.11: recently-used dot — compare the fresh transfer
+            // bytes against the stored baselines. Keys missing from the
+            // transfer map (metrics failed, or the server reports no
+            // bytes for them) are not touched: their dot and baseline
+            // stay as they were. An empty map touches nothing, so a
+            // failed refresh keeps every previous dot state.
+            recordRecentUse(
+                transfer.mapKeys { (id, _) -> recentUseKey(serverId, id) },
+                recentUseStore,
+            )
             val now = System.currentTimeMillis()
             val previous = db.keyDao().getForServer(serverId).associateBy { it.keyId }
             val fresh = remoteKeys.map { rk ->
@@ -281,6 +301,10 @@ class OutlineRepository(
             val keepIds = fresh.map { it.keyId }
             if (keepIds.isNotEmpty()) db.keyDao().deleteNotIn(serverId, keepIds)
             else db.keyDao().deleteForServer(serverId)
+            // v1.0.11: drop baselines for keys that no longer exist.
+            for ((keyId, _) in previous) {
+                if (keyId !in keepIds) recentUseStore.remove(recentUseKey(serverId, keyId))
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)

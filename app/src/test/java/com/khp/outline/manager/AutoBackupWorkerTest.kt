@@ -35,7 +35,7 @@ class AutoBackupWorkerTest {
 
     @Test
     fun captionFormat() {
-        assertEquals("💜SG-FREE_2026-12-09_21-00", autoBackupCaption("SG-FREE", ts()))
+        assertEquals("🤎SG-FREE_2026-12-09_21-00", autoBackupCaption("SG-FREE", ts()))
     }
 
     @Test
@@ -62,7 +62,7 @@ class AutoBackupWorkerTest {
         assertEquals(ServerBackupOutcome("SG-FREE", sentToChats = 2, networkError = false), outcome)
         assertEquals(listOf("111", "222"), sentTo)
         assertEquals("outline_SG-FREE_2026-12-09_21-00.json", fileNameSeen)
-        assertEquals("💜SG-FREE_2026-12-09_21-00", captionSeen)
+        assertEquals("🤎SG-FREE_2026-12-09_21-00", captionSeen)
     }
 
     @Test

@@ -20,8 +20,8 @@ import java.util.concurrent.TimeUnit
 /**
  * v1.0.7: daily auto-backup to Telegram.
  *
- * One v2 backup file PER SERVER (never one combined file), sent to the
- * user's two chats. The app's own full backup is sent — expiry, credit
+ * One v2 backup file PER SERVER (never one combined file), sent once
+ * per configured bot entry (v1.0.11: that bot -> its paired chat ID). The app's own full backup is sent — expiry, credit
  * and price included — so a dead server OR a lost phone restores
  * everything with nothing to re-enter by hand.
  *
@@ -53,13 +53,9 @@ class AutoBackupWorker(
             return Result.failure()
         }
         if (!settings.enabled) return Result.success()
-        if (settings.botToken.isBlank()) {
-            Log.w(TAG, "auto-backup: enabled but no bot token set")
-            return Result.success()
-        }
-        val chats = settings.targetChats()
-        if (chats.isEmpty()) {
-            Log.w(TAG, "auto-backup: enabled but no chat ID set")
+        val targets = settings.sendTargets()
+        if (targets.isEmpty()) {
+            Log.w(TAG, "auto-backup: enabled but no bot entry configured")
             return Result.success()
         }
         val app = applicationContext as? App ?: return Result.failure()
@@ -122,9 +118,9 @@ fun cancelAutoBackup(context: Context) {
     WorkManager.getInstance(context).cancelUniqueWork(AUTO_BACKUP_UNIQUE_WORK_NAME)
 }
 
-/** Caption for a server's backup file: `💜<ServerName>_<YYYY-MM-DD_HH-MM>`. */
+/** Caption for a server's backup file: `🤎<ServerName>_<YYYY-MM-DD_HH-MM>`. */
 fun autoBackupCaption(serverName: String, timestampMs: Long): String =
-    "💜${serverName}_${BackupCodec.backupTimestamp(timestampMs)}"
+    "🤎${serverName}_${BackupCodec.backupTimestamp(timestampMs)}"
 
 /** Outcome of backing up one server. */
 data class ServerBackupOutcome(
@@ -134,28 +130,38 @@ data class ServerBackupOutcome(
 )
 
 /**
- * Export + send ONE server's backup to every target chat (blank chat IDs
- * are skipped). Returns how many chats received it and whether a transient
- * network error was seen. Pure / testable: [send] defaults to the real
- * Telegram sender; tests pass a fake.
+ * Export + send ONE server's backup to every configured bot entry (that
+ * bot -> its paired chat ID; blank/incomplete entries are skipped).
+ * Returns how many entries received it and whether a transient network
+ * error was seen. Pure / testable: [send] defaults to null, meaning the
+ * real Telegram sender with each entry's own token; tests pass a fake
+ * that records the chat IDs it was asked to send to.
  */
 suspend fun sendServerBackup(
     serverName: String,
     json: String,
     settings: AutoBackupSettings,
     timestampMs: Long = System.currentTimeMillis(),
-    send: (chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult =
-        { chatId, bytes, fileName, caption ->
-            TelegramSender.sendDocumentDetailed(settings.botToken, chatId, bytes, fileName, caption)
-        },
+    send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
 ): ServerBackupOutcome {
     val bytes = json.toByteArray(Charsets.UTF_8)
     val fileName = BackupCodec.backupFileName(serverName, timestampMs)
     val caption = autoBackupCaption(serverName, timestampMs)
     var sent = 0
     var networkError = false
-    for (chatId in settings.targetChats()) {
-        when (send(chatId, bytes, fileName, caption)) {
+    for (target in settings.sendTargets()) {
+        val result = if (send != null) {
+            send(target.chatId, bytes, fileName, caption)
+        } else {
+            TelegramSender.sendDocumentDetailed(
+                target.botToken,
+                target.chatId,
+                bytes,
+                fileName,
+                caption,
+            )
+        }
+        when (result) {
             TelegramSender.TelegramSendResult.Success -> sent++
             TelegramSender.TelegramSendResult.NetworkError -> networkError = true
             else -> Unit // HttpError / InvalidInput: config problem, retry won't help

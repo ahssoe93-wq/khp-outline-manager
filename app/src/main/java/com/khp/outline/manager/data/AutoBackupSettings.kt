@@ -8,6 +8,9 @@ import androidx.security.crypto.MasterKey
 /**
  * v1.0.7: daily auto-backup settings — entered once by the user in
  * Settings (toggle + bot token + 2 chat IDs + Backup now button).
+ * v1.0.11: TWO bots — settings hold an [entries] list, one entry per
+ * bot (bot token + its paired chat ID); each backup file is sent once
+ * per entry, that bot -> its own chat ID.
  *
  * The bot token IS a secret (it can send as the backup bot), so it lives
  * in EncryptedSharedPreferences backed by the Android Keystore — the same
@@ -15,16 +18,33 @@ import androidx.security.crypto.MasterKey
  * logged. The enabled flag and chat IDs share the same encrypted store
  * for simplicity.
  *
+ * MIGRATION (v1.0.11): the old single-token keys ([KEY_BOT_TOKEN],
+ * [KEY_CHAT_ID_1], [KEY_CHAT_ID_2]) are still read on load when the new
+ * [KEY_ENTRIES] key is absent, and migrated via
+ * [migrateLegacyToEntries] — entry 1 = (old token, old chat 1),
+ * entry 2 = (old token, old chat 2), blank chat IDs dropped. The old
+ * keys are never deleted on load. Once saved, [KEY_ENTRIES] wins.
+ *
  * The UI wave reads/writes these through [loadAutoBackupSettings] /
  * [saveAutoBackupSettings] and (un)schedules the worker with
  * [com.khp.outline.manager.worker.scheduleAutoBackup] /
  * [com.khp.outline.manager.worker.cancelAutoBackup].
  */
+
+/** One backup bot: its token and the chat ID it sends to. */
+data class AutoBackupEntry(
+    val botToken: String = "",
+    val chatId: String = "",
+) {
+    /** Complete only when BOTH parts are present — blanks are skipped at send time. */
+    fun isComplete(): Boolean = botToken.isNotBlank() && chatId.isNotBlank()
+
+    fun trimmed(): AutoBackupEntry = copy(botToken = botToken.trim(), chatId = chatId.trim())
+}
+
 data class AutoBackupSettings(
     val enabled: Boolean = false,
-    val botToken: String = "",
-    val chatId1: String = "",
-    val chatId2: String = "",
+    val entries: List<AutoBackupEntry> = DEFAULT_ENTRIES,
 ) {
     companion object {
         /** Encrypted prefs file name. */
@@ -32,14 +52,166 @@ data class AutoBackupSettings(
 
         /** Storage keys (stable — do not rename; the worker reads them). */
         const val KEY_ENABLED = "auto_backup_enabled"
+
+        /** v1.0.11: JSON array of {token, chat} objects, see [encodeBackupEntries]. */
+        const val KEY_ENTRIES = "auto_backup_entries"
+
+        /** Legacy (pre-v1.0.11) keys — read for migration only, never deleted. */
         const val KEY_BOT_TOKEN = "auto_backup_bot_token"
         const val KEY_CHAT_ID_1 = "auto_backup_chat_id_1"
         const val KEY_CHAT_ID_2 = "auto_backup_chat_id_2"
+
+        /** First-open default: two empty entries, matching the v1.0.11 sample. */
+        val DEFAULT_ENTRIES: List<AutoBackupEntry> =
+            listOf(AutoBackupEntry(), AutoBackupEntry())
     }
 
-    /** Non-blank chat IDs, in send order. */
-    fun targetChats(): List<String> =
-        listOf(chatId1.trim(), chatId2.trim()).filter { it.isNotEmpty() }
+    /**
+     * Legacy constructor (pre-v1.0.11 single token + two chats) — kept so
+     * existing callers/tests keep compiling; builds entries via migration.
+     */
+    constructor(
+        enabled: Boolean,
+        botToken: String,
+        chatId1: String,
+        chatId2: String,
+    ) : this(enabled, migrateLegacyToEntries(botToken, chatId1, chatId2))
+
+    /**
+     * Legacy read compat: the first non-blank token / the first two chats.
+     * [com.khp.outline.manager.MainViewModel.backupNow] guards on these,
+     * so they must reflect ANY configured entry, not just entry 1.
+     */
+    val botToken: String
+        get() = entries.firstOrNull { it.botToken.isNotBlank() }?.botToken.orEmpty()
+    val chatId1: String get() = entries.getOrNull(0)?.chatId.orEmpty()
+    val chatId2: String get() = entries.getOrNull(1)?.chatId.orEmpty()
+
+    /**
+     * Complete entries (token + chat ID both non-blank), in order — the
+     * send targets. One backup file goes to each of these, that entry's
+     * bot -> that entry's chat ID. Blank/incomplete entries are skipped.
+     */
+    fun sendTargets(): List<AutoBackupEntry> =
+        entries.map { it.trimmed() }.filter { it.isComplete() }
+
+    /** Non-blank chat IDs, in send order (legacy read compat). */
+    fun targetChats(): List<String> = sendTargets().map { it.chatId }
+}
+
+/**
+ * Migrate pre-v1.0.11 single-token settings into entries: entry 1 =
+ * (old token, old chat 1), entry 2 = (old token, old chat 2), dropping
+ * entries whose chat ID is blank. If the token exists but both chat IDs
+ * are blank, keep one entry holding the token so it is not lost.
+ * Pure / unit-testable.
+ */
+fun migrateLegacyToEntries(
+    botToken: String,
+    chatId1: String,
+    chatId2: String,
+): List<AutoBackupEntry> {
+    val token = botToken.trim()
+    val chats = listOf(chatId1.trim(), chatId2.trim()).filter { it.isNotEmpty() }
+    if (chats.isNotEmpty()) return chats.map { AutoBackupEntry(token, it) }
+    return if (token.isNotEmpty()) listOf(AutoBackupEntry(token, "")) else emptyList()
+}
+
+/** Encode entries as a JSON array of {"token": ..., "chat": ...} objects. Pure / unit-testable. */
+fun encodeBackupEntries(entries: List<AutoBackupEntry>): String =
+    entries.joinToString(separator = ",", prefix = "[", postfix = "]") { entry ->
+        """{"token":${jsonString(entry.botToken)},"chat":${jsonString(entry.chatId)}}"""
+    }
+
+private fun jsonString(value: String): String = buildString {
+    append('"')
+    for (c in value) {
+        when (c) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (c < ' ') append("\\u%04x".format(c.code)) else append(c)
+        }
+    }
+    append('"')
+}
+
+/**
+ * Decode [encodeBackupEntries] output. Hand-rolled (org.json is an
+ * Android stub under plain JVM unit tests) — tolerates malformed input
+ * by returning whatever complete objects it can find. Pure / unit-testable.
+ */
+fun decodeBackupEntries(json: String): List<AutoBackupEntry> {
+    val entries = mutableListOf<AutoBackupEntry>()
+    var i = 0
+    fun readString(start: Int): Pair<String, Int>? {
+        if (start >= json.length || json[start] != '"') return null
+        val out = StringBuilder()
+        var j = start + 1
+        while (j < json.length) {
+            val c = json[j]
+            when {
+                c == '\\' && j + 1 < json.length -> {
+                    when (val e = json[j + 1]) {
+                        '"' -> out.append('"')
+                        '\\' -> out.append('\\')
+                        'n' -> out.append('\n')
+                        'r' -> out.append('\r')
+                        't' -> out.append('\t')
+                        'u' -> {
+                            val hex = json.substring(
+                                (j + 2).coerceAtMost(json.length),
+                                (j + 6).coerceAtMost(json.length),
+                            )
+                            out.append(hex.toIntOrNull(16)?.toChar() ?: '?')
+                            j += 4
+                        }
+                        else -> out.append(e)
+                    }
+                    j += 2
+                }
+                c == '"' -> return out.toString() to j + 1
+                else -> {
+                    out.append(c)
+                    j++
+                }
+            }
+        }
+        return null
+    }
+    while (i < json.length) {
+        if (json[i] != '{') {
+            i++
+            continue
+        }
+        var token = ""
+        var chat = ""
+        var j = i + 1
+        while (j < json.length && json[j] != '}') {
+            val key = readString(json.indexOf('"', j).takeIf { it >= 0 } ?: break)
+                ?: break
+            j = key.second
+            val colon = json.indexOf(':', j)
+            if (colon < 0) break
+            val valueStart = json.indexOf('"', colon)
+            if (valueStart < 0) break
+            val value = readString(valueStart) ?: break
+            when (key.first) {
+                "token" -> token = value.first
+                "chat" -> chat = value.first
+            }
+            j = value.second
+        }
+        if (j < json.length && json[j] == '}') {
+            entries += AutoBackupEntry(token, chat)
+            i = j + 1
+        } else {
+            i++
+        }
+    }
+    return entries
 }
 
 private fun autoBackupPrefs(context: Context): SharedPreferences {
@@ -57,19 +229,42 @@ private fun autoBackupPrefs(context: Context): SharedPreferences {
 
 fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
     val prefs = autoBackupPrefs(context)
-    return AutoBackupSettings(
-        enabled = prefs.getBoolean(AutoBackupSettings.KEY_ENABLED, false),
+    val enabled = prefs.getBoolean(AutoBackupSettings.KEY_ENABLED, false)
+    // v1.0.11 entries key wins when present.
+    val entriesJson = prefs.getString(AutoBackupSettings.KEY_ENTRIES, null)
+    if (entriesJson != null) {
+        val entries = decodeBackupEntries(entriesJson)
+        return AutoBackupSettings(
+            enabled = enabled,
+            entries = entries.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
+        )
+    }
+    // No entries yet: migrate the old single-token keys if they exist.
+    // The old keys are left in place (readable, never deleted on load).
+    val hasLegacy = prefs.contains(AutoBackupSettings.KEY_BOT_TOKEN) ||
+        prefs.contains(AutoBackupSettings.KEY_CHAT_ID_1) ||
+        prefs.contains(AutoBackupSettings.KEY_CHAT_ID_2)
+    if (!hasLegacy) {
+        return AutoBackupSettings(enabled = enabled, entries = AutoBackupSettings.DEFAULT_ENTRIES)
+    }
+    val migrated = migrateLegacyToEntries(
         botToken = prefs.getString(AutoBackupSettings.KEY_BOT_TOKEN, "").orEmpty(),
         chatId1 = prefs.getString(AutoBackupSettings.KEY_CHAT_ID_1, "").orEmpty(),
         chatId2 = prefs.getString(AutoBackupSettings.KEY_CHAT_ID_2, "").orEmpty(),
     )
+    return AutoBackupSettings(
+        enabled = enabled,
+        entries = migrated.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
+    )
 }
 
 fun saveAutoBackupSettings(context: Context, settings: AutoBackupSettings) {
+    // Only the new entries key is written; legacy keys are left untouched.
     autoBackupPrefs(context).edit()
         .putBoolean(AutoBackupSettings.KEY_ENABLED, settings.enabled)
-        .putString(AutoBackupSettings.KEY_BOT_TOKEN, settings.botToken.trim())
-        .putString(AutoBackupSettings.KEY_CHAT_ID_1, settings.chatId1.trim())
-        .putString(AutoBackupSettings.KEY_CHAT_ID_2, settings.chatId2.trim())
+        .putString(
+            AutoBackupSettings.KEY_ENTRIES,
+            encodeBackupEntries(settings.entries.map { it.trimmed() }),
+        )
         .apply()
 }

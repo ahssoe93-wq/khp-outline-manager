@@ -113,7 +113,7 @@
         <item quantity="one">1 key</item>
         <item quantity="other">%1$d keys</item>
     </plurals>
-    <string name="used_of_limit">%1$s used of %2$s</string>
+    <string name="used_of_limit">%1$s / %2$s</string>
     <string name="used">%1$s used</string>
     <string name="unknown_usage">Usage unknown</string>
 
@@ -201,6 +201,11 @@
     <string name="auto_backup_bot_token">Bot token</string>
     <string name="auto_backup_chat_id_1">Chat ID 1</string>
     <string name="auto_backup_chat_id_2">Chat ID 2 (optional)</string>
+    <string name="auto_backup_bot_1">Bot 1</string>
+    <string name="auto_backup_bot_2">Bot 2</string>
+    <string name="auto_backup_bot_number">Bot %1$d</string>
+    <string name="auto_backup_chat_id">Chat ID</string>
+    <string name="auto_backup_add_bot">+ Add bot</string>
     <string name="auto_backup_now">Backup now</string>
     <string name="auto_backup_sent">Backup sent to Telegram: %1$d servers</string>
     <string name="auto_backup_no_config">Enter the bot token and at least one chat ID first</string>

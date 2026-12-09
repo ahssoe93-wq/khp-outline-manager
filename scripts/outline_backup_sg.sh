@@ -1,5 +1,5 @@
 #!/bin/bash
-# SG-FREE Outline backup — same pattern as 3xui_backup.sh (KHP 💜).
+# SG-FREE Outline backup — same pattern as 3xui_backup.sh (KHP 🤎).
 # Runs ON SG-GIFT (the VPS where the Outline server lives).
 # No sqlite3: Outline keys come from the Management API, not a .db file.
 # Reads the API URL from /opt/outline/access.txt and the two bots from
@@ -46,12 +46,12 @@ jq -e '.accessKeys' "$LIVE_JSON" >/dev/null 2>&1 || { echo "ERROR: cannot reach 
 python3 /root/outline_backup_build.py "$LIVE_JSON" "$API_URL" "$BACKUP_NAME" || { echo "ERROR: build failed"; exit 1; }
 rm -f "$LIVE_JSON"
 
-# 5. Send to both bots (KHP 💜)
+# 5. Send to both bots (KHP 🤎)
 curl -s -F document=@"$BACKUP_NAME" \
-     -F caption="💜SG-FREE_$TIMESTAMP" \
+     -F caption="🤎SG-FREE_$TIMESTAMP" \
      "https://api.telegram.org/bot$TOKEN1/sendDocument?chat_id=$CHAT_ID1"
 curl -s -F document=@"$BACKUP_NAME" \
-     -F caption="💜SG-FREE_$TIMESTAMP" \
+     -F caption="🤎SG-FREE_$TIMESTAMP" \
      "https://api.telegram.org/bot$TOKEN2/sendDocument?chat_id=$CHAT_ID2"
 
 # 6. Delete temp file

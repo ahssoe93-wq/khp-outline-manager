@@ -120,6 +120,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.khp.outline.manager.data.AutoBackupEntry
 import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
@@ -1974,40 +1975,49 @@ private fun KeyRowCard(
         ),
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            // v1.0.11: pills sit in FIXED slots, right-aligned as a group,
+            // so they line up top-to-bottom across cards: slot 1 = TG/VB,
+            // slot 2 = Credit, slot 3 = 'Moved from …'. An empty slot
+            // keeps an invisible same-size pill so the later slots stay
+            // in place (a Credit-only card still shows Credit in slot 2).
+            // The name takes the remaining width and ellipsizes.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = displayName,
                     fontSize = 16.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
-                if (isTelegram) {
+                val isUnpaidCredit = row.isCredit && row.paidAtEpochMs == null
+                if (isTelegram || isViber || isUnpaidCredit || row.movedFromServer != null) {
                     Spacer(Modifier.width(6.dp))
-                    BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
-                }
-                if (isViber) {
-                    Spacer(Modifier.width(6.dp))
-                    BadgePill(text = "VB", containerColor = KhpColors.Lime, textColor = Color.Black)
-                }
-                // v1.0.8: 'Moved from SG' — after the TG/VB pills.
-                row.movedFromServer?.let { from ->
-                    Spacer(Modifier.width(6.dp))
-                    BadgePill(
-                        text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
-                        containerColor = KhpColors.Lime, textColor = Color.Black,
-                    )
-                }
-                if (row.isCredit && row.paidAtEpochMs == null) {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .background(KhpColors.Amber.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.credit_badge),
-                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
-                        )
+                        // Slot 1: TG / VB.
+                        if (isTelegram) {
+                            BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
+                        } else if (isViber) {
+                            BadgePill(text = "VB", containerColor = KhpColors.Lime, textColor = Color.Black)
+                        } else {
+                            Box(Modifier.alpha(0f)) {
+                                BadgePill(text = "TG", containerColor = KhpColors.Lime, textColor = Color.Black)
+                            }
+                        }
+                        // Slot 2: Credit.
+                        if (isUnpaidCredit) {
+                            CreditBadge()
+                        } else {
+                            Box(Modifier.alpha(0f)) { CreditBadge() }
+                        }
+                        // Slot 3 (v1.0.8): 'Moved from SG' — after Credit.
+                        row.movedFromServer?.let { from ->
+                            BadgePill(
+                                text = stringResource(R.string.moved_from, MoveKey.shortServerCode(from)),
+                                containerColor = KhpColors.Lime, textColor = Color.Black,
+                            )
+                        }
                     }
                 }
             }
@@ -2021,12 +2031,28 @@ private fun KeyRowCard(
                     used * 10 >= limit * 9 -> KhpColors.Amber
                     else -> KhpColors.Lime
                 }
-                LinearProgressIndicator(
-                    progress = { ratio },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = barColor,
-                    trackColor = KhpColors.SurfaceHigh,
-                )
+                // v1.0.11: 16dp status dot at the bar's right end — green =
+                // used since the last refresh, grey = not used. This is a
+                // real composable, NOT the progress indicator's stop
+                // indicator (drawStopIndicator = {}). The bar colour
+                // stays its own signal (lime < 90%, amber >= 90%, red
+                // over limit).
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    LinearProgressIndicator(
+                        progress = { ratio },
+                        modifier = Modifier.weight(1f),
+                        color = barColor,
+                        trackColor = KhpColors.SurfaceHigh,
+                        drawStopIndicator = {},
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier.size(16.dp).background(
+                            if (row.recentlyUsed) KhpColors.Lime else KhpColors.OnSurfaceMuted,
+                            CircleShape,
+                        ),
+                    )
+                }
             }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2038,8 +2064,13 @@ private fun KeyRowCard(
                             UsageFormat.formatBytes(row.dataLimitBytes!!),
                         )
                     } else {
-                        stringResource(R.string.used, UsageFormat.formatBytes(row.trafficBytes ?: 0L)) +
-                            " • " + stringResource(R.string.no_gb_limit)
+                        // v1.0.11: no-limit keys read the same way —
+                        // "0 B / No GB limit".
+                        stringResource(
+                            R.string.used_of_limit,
+                            UsageFormat.formatBytes(row.trafficBytes ?: 0L),
+                            stringResource(R.string.no_gb_limit),
+                        )
                     },
                     color = KhpColors.OnSurfaceMuted, fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
@@ -2100,6 +2131,21 @@ private fun BadgePill(text: String, containerColor: Color, textColor: Color) {
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(text = text, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = textColor)
+    }
+}
+
+/** v1.0.11: amber Credit pill (slot 2 in the key-card pill row). */
+@Composable
+private fun CreditBadge() {
+    Box(
+        modifier = Modifier
+            .background(KhpColors.Amber.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.credit_badge),
+            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KhpColors.Amber,
+        )
     }
 }
 
@@ -3447,11 +3493,12 @@ private fun SettingsScreen(
             ) { Text(stringResource(R.string.backup_export), fontWeight = FontWeight.Bold) }
             OutlinedButton(onClick = onImport) { Text(stringResource(R.string.backup_import)) }
             Spacer(Modifier.height(16.dp))
-            // v1.0.7: Auto backup (Telegram) — the bot token and chat IDs
+            // v1.0.7: Auto backup (Telegram) — the bot tokens and chat IDs
             // are entered once by the user on this phone and stored
             // encrypted; they are NEVER prefilled or hardcoded. The toggle
             // schedules / cancels the daily worker; 'Backup now' sends
-            // every server's file immediately.
+            // every server's file immediately. v1.0.11: two bot entries,
+            // one (token + chat ID) per bot, "+ Add bot" adds more.
             Text(stringResource(R.string.auto_backup_title), fontWeight = FontWeight.Bold, fontSize = 17.sp)
             var autoSettings by remember { mutableStateOf<AutoBackupSettings?>(null) }
             LaunchedEffect(Unit) {
@@ -3475,31 +3522,48 @@ private fun SettingsScreen(
                         },
                     )
                 }
-                OutlinedTextField(
-                    value = settings.botToken,
-                    onValueChange = { save(settings.copy(botToken = it)) },
+                // v1.0.11: two bots — one (bot token + chat ID) entry per
+                // bot; each bot sends the backup to its paired chat ID.
+                // "+ Add bot" appends another empty entry. No removal UI:
+                // a blank entry is simply skipped at send time.
+                settings.entries.forEachIndexed { index, entry ->
+                    val heading = when (index) {
+                        0 -> stringResource(R.string.auto_backup_bot_1)
+                        1 -> stringResource(R.string.auto_backup_bot_2)
+                        else -> stringResource(R.string.auto_backup_bot_number, index + 1)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(heading, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    fun updateEntry(next: AutoBackupEntry) {
+                        val updated = settings.entries.toMutableList()
+                            .also { it[index] = next }
+                        save(settings.copy(entries = updated))
+                    }
+                    OutlinedTextField(
+                        value = entry.botToken,
+                        onValueChange = { updateEntry(entry.copy(botToken = it)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.auto_backup_bot_token)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = entry.chatId,
+                        onValueChange = { updateEntry(entry.copy(chatId = it)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.auto_backup_chat_id)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        save(settings.copy(entries = settings.entries + AutoBackupEntry()))
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.auto_backup_bot_token)) },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = settings.chatId1,
-                    onValueChange = { save(settings.copy(chatId1 = it)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.auto_backup_chat_id_1)) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = settings.chatId2,
-                    onValueChange = { save(settings.copy(chatId2 = it)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.auto_backup_chat_id_2)) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                )
+                ) { Text(stringResource(R.string.auto_backup_add_bot)) }
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = { vm.backupNow() },

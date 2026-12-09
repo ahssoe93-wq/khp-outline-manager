@@ -111,7 +111,7 @@
         <item quantity="one">သော့ 1 ခု</item>
         <item quantity="other">သော့ %1$d ခု</item>
     </plurals>
-    <string name="used_of_limit">%2$s ထဲက %1$s သုံးပြီးပြီ</string>
+    <string name="used_of_limit">%1$s / %2$s</string>
     <string name="used">%1$s သုံးပြီးပြီ</string>
     <string name="unknown_usage">သုံးစွဲမှု မသိပါ</string>
 
@@ -201,6 +201,11 @@
     <string name="auto_backup_bot_token">Bot token</string>
     <string name="auto_backup_chat_id_1">Chat ID 1</string>
     <string name="auto_backup_chat_id_2">Chat ID 2 (မဖြစ်မနေ မဟုတ်)</string>
+    <string name="auto_backup_bot_1">Bot 1</string>
+    <string name="auto_backup_bot_2">Bot 2</string>
+    <string name="auto_backup_bot_number">Bot %1$d</string>
+    <string name="auto_backup_chat_id">Chat ID</string>
+    <string name="auto_backup_add_bot">+ Bot ထည့်ရန်</string>
     <string name="auto_backup_now">အခု အရန်သိမ်းရန်</string>
     <string name="auto_backup_sent">Telegram ကို အရန်ဖိုင် ပို့ပြီးပါပြီ: ဆာဗာ %1$d ခု</string>
     <string name="auto_backup_no_config">Bot token နဲ့ Chat ID အနည်းဆုံး တစ်ခုကို အရင် ဖြည့်ပါ</string>
