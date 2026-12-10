@@ -308,11 +308,15 @@ class V1016Phase2Test {
     fun `Settings offers the backup hour picker and reschedules on change`() {
         val source = sourceFile("MainActivity.kt")
         assertTrue(source.contains("BackupHourPickerDialog"))
-        assertTrue(source.contains("rescheduleAutoBackup(context, hour)"))
+        // v1.0.18 (item 2): the picker now returns hour AND minute
+        // (phone-style AM/PM), so the reschedule carries both.
+        assertTrue(source.contains("rescheduleAutoBackup(context, hour, minute = minute)"))
         // v1.0.17: enabling schedules BOTH backup times (Time 2 only
         // when set), so the toggle calls the plural scheduler.
         assertTrue(source.contains("scheduleAutoBackups(context, settings)"))
-        assertTrue(source.contains("rememberTimePickerState"))
+        // v1.0.18 (item 2): the clock-dial TimePicker is gone — the
+        // picker is hour/minute boxes + AM/PM pills.
+        assertFalse(source.contains("rememberTimePickerState"))
     }
 
     @Test

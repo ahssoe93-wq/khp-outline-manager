@@ -13,7 +13,9 @@ import com.khp.outline.manager.App
 import com.khp.outline.manager.PREFS_LAST_BACKUP_SENT_AT_MS
 import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
+import com.khp.outline.manager.data.BackupSecrets
 import com.khp.outline.manager.data.TelegramSender
+import com.khp.outline.manager.data.encryptedBackupSecretsFor
 import com.khp.outline.manager.data.loadAutoBackupSettings
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -75,7 +77,11 @@ class AutoBackupWorker(
             return Result.failure()
         }
         val runTimestamp = System.currentTimeMillis()
-        val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp)
+        // v1.0.18 (item 3): lock the bot entries into every file of
+        // this run with the backup password (null = no password set,
+        // files export exactly as before).
+        val secrets = encryptedBackupSecretsFor(settings)
+        val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp, backupSecrets = secrets)
         // v1.0.17 (item 4): the Settings health warning reads these —
         // a run that sent anything stamps "last sent" (and clears a
         // previous failure); a run that sent nothing at all stamps
@@ -142,6 +148,17 @@ fun backupHours(settings: AutoBackupSettings): List<Int> =
     listOfNotNull(settings.backupHour, settings.backupHour2)
 
 /**
+ * v1.0.18 (item 2): the daily backup TIMES to schedule, in order —
+ * (hour, minute) pairs. Time 1 always, Time 2 only when set.
+ * Pure / unit-testable.
+ */
+fun backupTimes(settings: AutoBackupSettings): List<Pair<Int, Int>> =
+    listOfNotNull(
+        settings.backupHour to settings.backupMinute,
+        settings.backupHour2?.let { it to (settings.backupMinute2 ?: 0) },
+    )
+
+/**
  * v1.0.16 (Phase 2, item 2): the default daily backup hour, local
  * time — 09:00. Before this the schedule had no fixed hour (the first
  * run landed ~24h after the toggle); 09:00 is the new default for a
@@ -157,12 +174,22 @@ const val DEFAULT_BACKUP_HOUR = 9
  * answer is tomorrow at that hour. Out-of-range hours are clamped to
  * 0-23. Pure / unit-testable.
  */
-fun millisUntilNextBackupHour(hour: Int, nowMs: Long): Long {
+fun millisUntilNextBackupHour(hour: Int, nowMs: Long): Long =
+    millisUntilNextBackupTime(hour, 0, nowMs)
+
+/**
+ * v1.0.18 (item 2): millis from [nowMs] until the next occurrence of
+ * [hour]:[minute] local time. Same strictly-in-the-future rule as
+ * [millisUntilNextBackupHour]; out-of-range values are clamped
+ * (hour 0-23, minute 0-59). Pure / unit-testable.
+ */
+fun millisUntilNextBackupTime(hour: Int, minute: Int, nowMs: Long): Long {
     val h = hour.coerceIn(0, 23)
+    val m = minute.coerceIn(0, 59)
     val target = java.util.Calendar.getInstance().apply {
         timeInMillis = nowMs
         set(java.util.Calendar.HOUR_OF_DAY, h)
-        set(java.util.Calendar.MINUTE, 0)
+        set(java.util.Calendar.MINUTE, m)
         set(java.util.Calendar.SECOND, 0)
         set(java.util.Calendar.MILLISECOND, 0)
     }.timeInMillis
@@ -172,7 +199,7 @@ fun millisUntilNextBackupHour(hour: Int, nowMs: Long): Long {
 
 /**
  * Enqueue the daily auto-backup (KEEP: never duplicates the schedule).
- * The first run lands on the next [hour]:00 local time, then every
+ * The first run lands on the next [hour]:[minute] local time, then every
  * 24h after that. No-arg callers get the default hour. [workName]
  * picks the slot: Time 1 uses [AUTO_BACKUP_UNIQUE_WORK_NAME], Time 2
  * uses [AUTO_BACKUP_UNIQUE_WORK_NAME_2].
@@ -182,10 +209,11 @@ fun scheduleAutoBackup(
     context: Context,
     hour: Int = DEFAULT_BACKUP_HOUR,
     workName: String = AUTO_BACKUP_UNIQUE_WORK_NAME,
+    minute: Int = 0,
 ) {
     val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(24, TimeUnit.HOURS)
         .setInitialDelay(
-            millisUntilNextBackupHour(hour, System.currentTimeMillis()),
+            millisUntilNextBackupTime(hour, minute, System.currentTimeMillis()),
             TimeUnit.MILLISECONDS,
         )
         .setConstraints(
@@ -208,9 +236,15 @@ fun scheduleAutoBackup(
  * other.
  */
 fun scheduleAutoBackups(context: Context, settings: AutoBackupSettings) {
-    scheduleAutoBackup(context, settings.backupHour, AUTO_BACKUP_UNIQUE_WORK_NAME)
+    scheduleAutoBackup(
+        context, settings.backupHour, AUTO_BACKUP_UNIQUE_WORK_NAME,
+        settings.backupMinute,
+    )
     settings.backupHour2?.let { hour2 ->
-        scheduleAutoBackup(context, hour2, AUTO_BACKUP_UNIQUE_WORK_NAME_2)
+        scheduleAutoBackup(
+            context, hour2, AUTO_BACKUP_UNIQUE_WORK_NAME_2,
+            settings.backupMinute2 ?: 0,
+        )
     }
 }
 
@@ -222,9 +256,14 @@ fun scheduleAutoBackups(context: Context, settings: AutoBackupSettings) {
  * duplicate). The next run lands on the next [hour]:00. [workName]
  * picks the slot (default Time 1).
  */
-fun rescheduleAutoBackup(context: Context, hour: Int, workName: String = AUTO_BACKUP_UNIQUE_WORK_NAME) {
+fun rescheduleAutoBackup(
+    context: Context,
+    hour: Int,
+    workName: String = AUTO_BACKUP_UNIQUE_WORK_NAME,
+    minute: Int = 0,
+) {
     cancelAutoBackupWork(context, workName)
-    scheduleAutoBackup(context, hour, workName)
+    scheduleAutoBackup(context, hour, workName, minute)
 }
 
 /**
@@ -254,8 +293,18 @@ fun cancelAutoBackup(context: Context) {
 }
 
 /** Caption for a server's backup file: `🤎<ServerName>_<YYYY-MM-DD_HH-MM>`. */
-fun autoBackupCaption(serverName: String, timestampMs: Long): String =
-    "🤎${serverName}_${BackupCodec.backupTimestamp(timestampMs)}"
+fun autoBackupCaption(
+    serverName: String,
+    timestampMs: Long,
+    /**
+     * v1.0.18 (item 6): on-key-change files carry `_CHANGE` in the
+     * caption too (`🤎<Server>_CHANGE_<ts>`), so they are easy to tell
+     * apart in Telegram as well as by filename.
+     */
+    changeBackup: Boolean = false,
+): String =
+    if (changeBackup) "🤎${serverName}_CHANGE_${BackupCodec.backupTimestamp(timestampMs)}"
+    else "🤎${serverName}_${BackupCodec.backupTimestamp(timestampMs)}"
 
 /** Outcome of backing up one server. */
 data class ServerBackupOutcome(
@@ -277,11 +326,20 @@ suspend fun sendServerBackup(
     json: String,
     settings: AutoBackupSettings,
     timestampMs: Long = System.currentTimeMillis(),
+    /**
+     * v1.0.18 (item 6): an on-key-change send — the filename carries
+     * `_CHANGE` (see [BackupCodec.backupChangeFileName]) and so does
+     * the caption, so it never mixes with the daily backups.
+     * Kept BEFORE [send] so tests can pass the fake sender as a
+     * trailing lambda.
+     */
+    changeBackup: Boolean = false,
     send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
 ): ServerBackupOutcome {
     val bytes = json.toByteArray(Charsets.UTF_8)
-    val fileName = BackupCodec.backupFileName(serverName, timestampMs)
-    val caption = autoBackupCaption(serverName, timestampMs)
+    val fileName = if (changeBackup) BackupCodec.backupChangeFileName(serverName, timestampMs)
+    else BackupCodec.backupFileName(serverName, timestampMs)
+    val caption = autoBackupCaption(serverName, timestampMs, changeBackup)
     var sent = 0
     var networkError = false
     for (target in settings.sendTargets()) {
@@ -309,12 +367,13 @@ suspend fun sendServerBackup(
 const val COMBINED_BACKUP_SERVER_NAME = "ALL_SERVERS"
 
 /** v1.0.12: filename for the combined all-servers backup file. */
-fun combinedBackupFileName(timestampMs: Long): String =
-    BackupCodec.backupFileName(COMBINED_BACKUP_SERVER_NAME, timestampMs)
+fun combinedBackupFileName(timestampMs: Long, changeBackup: Boolean = false): String =
+    if (changeBackup) BackupCodec.backupChangeFileName(COMBINED_BACKUP_SERVER_NAME, timestampMs)
+    else BackupCodec.backupFileName(COMBINED_BACKUP_SERVER_NAME, timestampMs)
 
 /** v1.0.12: caption for the combined all-servers backup file. */
-fun combinedBackupCaption(timestampMs: Long): String =
-    autoBackupCaption(COMBINED_BACKUP_SERVER_NAME, timestampMs)
+fun combinedBackupCaption(timestampMs: Long, changeBackup: Boolean = false): String =
+    autoBackupCaption(COMBINED_BACKUP_SERVER_NAME, timestampMs, changeBackup)
 
 /**
  * v1.0.12: send the combined all-servers backup — the existing full-backup
@@ -327,9 +386,13 @@ suspend fun sendCombinedBackup(
     json: String,
     settings: AutoBackupSettings,
     timestampMs: Long = System.currentTimeMillis(),
+    changeBackup: Boolean = false,
     send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
 ): ServerBackupOutcome =
-    sendServerBackup(COMBINED_BACKUP_SERVER_NAME, json, settings, timestampMs, send)
+    sendServerBackup(
+        COMBINED_BACKUP_SERVER_NAME, json, settings, timestampMs,
+        changeBackup = changeBackup, send = send,
+    )
 
 /**
  * v1.0.12: send a whole run's backups — one file per server FIRST, then
@@ -350,13 +413,28 @@ suspend fun sendAllServerBackups(
     fullServers: List<BackupCodec.FullBackupServer>,
     settings: AutoBackupSettings,
     timestampMs: Long = System.currentTimeMillis(),
+    /**
+     * v1.0.18 (item 3): the password-locked bot entries, written into
+     * every file of this run (null = no secrets in the files).
+     */
+    backupSecrets: BackupSecrets.Encrypted? = null,
+    /**
+     * v1.0.18 (item 6): an on-key-change run — every filename and
+     * caption carries `_CHANGE`.
+     */
+    changeBackup: Boolean = false,
+    // [send] stays LAST so tests can pass the fake sender as a
+    // trailing lambda.
     send: ((chatId: String, bytes: ByteArray, fileName: String, caption: String) -> TelegramSender.TelegramSendResult)? = null,
 ): List<ServerBackupOutcome> {
     val outcomes = mutableListOf<ServerBackupOutcome>()
     for (server in fullServers) {
         val outcome = try {
-            val json = BackupCodec.exportSingleServer(server)
-            sendServerBackup(server.name, json, settings, timestampMs, send)
+            val json = BackupCodec.exportSingleServer(server, backupSecrets)
+            sendServerBackup(
+                server.name, json, settings, timestampMs,
+                changeBackup = changeBackup, send = send,
+            )
         } catch (e: IOException) {
             ServerBackupOutcome(server.name, sentToChats = 0, networkError = true)
         } catch (e: Exception) {
@@ -368,8 +446,11 @@ suspend fun sendAllServerBackups(
     }
     if (fullServers.isNotEmpty()) {
         val combined = try {
-            val json = BackupCodec.exportFull(fullServers)
-            sendCombinedBackup(json, settings, timestampMs, send)
+            val json = BackupCodec.exportFull(fullServers, backupSecrets)
+            sendCombinedBackup(
+                json, settings, timestampMs,
+                changeBackup = changeBackup, send = send,
+            )
         } catch (e: IOException) {
             ServerBackupOutcome(COMBINED_BACKUP_SERVER_NAME, sentToChats = 0, networkError = true)
         } catch (e: Exception) {

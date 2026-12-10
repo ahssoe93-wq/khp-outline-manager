@@ -306,8 +306,8 @@
     <string name="export_csv">Export CSV</string>
     <string name="export_csv_failed">Could not export the sales CSV</string>
     <string name="backup_time">Backup time</string>
-    <string name="backup_time_hint">Sent every day at this hour, on the hour (:00).</string>
-    <string name="backup_time_minutes_note">Minutes are fixed at :00 — pick the hour only.</string>
+    <string name="backup_time_hint">Sent every day at this time.</string>
+    <string name="backup_time_minutes_note">Any minute — pick the hour and minute.</string>
     <string name="fingerprint_unlock">Use fingerprint</string>
     <string name="fingerprint_hint">Unlock with your fingerprint instead of typing the PIN. Your PIN still works.</string>
     <string name="fingerprint_not_enrolled">No fingerprint enrolled on this device</string>
@@ -364,4 +364,51 @@
     <string name="notif_expiring_3days_body">%1$s expires in 3 days</string>
     <string name="notif_expiring_today_title">Key expires today</string>
     <string name="notif_expiring_today_body">%1$s expires today</string>
+    <!-- v1.0.18 (item 3): password-locked bot tokens in the backup file -->
+    <string name="backup_password">Backup password</string>
+    <string name="backup_password_hint">Locks the bot token and chat IDs inside backup files. Restore asks for this password.</string>
+    <string name="backup_password_title">Backup password</string>
+    <string name="backup_password_restore_hint">This backup file has saved bot details, locked with a password. Enter the backup password to restore them.</string>
+    <string name="backup_password_wrong">Wrong password — try again.</string>
+    <string name="backup_password_unlock">Unlock</string>
+    <string name="backup_bots_restored">Bot details restored from the backup</string>
+    <!-- v1.0.18 (item 4): update-migration warning -->
+    <string name="update_migration_warning">This update cannot install over the current app — the app signature changed. Back up first, then uninstall the old app, install the update, and restore your backup.</string>
+    <!-- v1.0.18 (item 5): notifications-off reminder -->
+    <string name="alerts_notif_off">Notifications are off — server-down, leak and expiring-soon alerts will not work. Turn notifications on in the phone settings to receive them.</string>
+    <!-- v1.0.18 (items 6 + 8): key-change backup + daily sales report toggles -->
+    <string name="backup_on_key_change">Backup on key change</string>
+    <string name="backup_on_key_change_hint">Send a backup 2 minutes after every key change.</string>
+    <string name="daily_sales_report">Daily sales report</string>
+    <string name="daily_sales_report_hint">Send daily sales to Telegram at 00:00.</string>
+    <!-- v1.0.18 (item 9): Never used pill + server header count -->
+    <string name="never_used">Never used</string>
+    <plurals name="never_used_count">
+        <item quantity="one">%d key never used</item>
+        <item quantity="other">%d keys never used</item>
+    </plurals>
+    <!-- v1.0.18 (item 7): bulk move all keys -->
+    <string name="move_all_keys">Move all keys</string>
+    <string name="move_all_same">Name, password, expiry and GB stay the same.</string>
+    <string name="move_all_sales_stay">Sales stay on %1$s — no new sale.</string>
+    <string name="move_all_pick_destination">Pick a destination server</string>
+    <string name="move_all_stopped_at">Stopped at %1$s</string>
+    <string name="move_all_moved">%1$d/%2$d moved</string>
+    <plurals name="move_all_count">
+        <item quantity="one">%d key will move.</item>
+        <item quantity="other">%d keys will move.</item>
+    </plurals>
+    <plurals name="move_all_done">
+        <item quantity="one">%d key moved</item>
+        <item quantity="other">%d keys moved</item>
+    </plurals>
+    <!-- v1.0.18 (item 10): renew from notification -->
+    <string name="notif_renew_action">Renew 1M</string>
+    <string name="notif_open_app">Open app</string>
+    <string name="notif_renewed_title">Key renewed</string>
+    <string name="notif_renewed_body">%1$s renewed for 1 month — now expires %2$s.</string>
+    <string name="notif_renew_failed_title">Could not renew key</string>
+    <string name="notif_renew_failed_body">%1$s was not renewed — the server could not be reached. Open the app and try again.</string>
+    <string name="move_all_done_one">1 key moved</string>
+    <string name="move_all_done_many">%d keys moved</string>
 </resources>

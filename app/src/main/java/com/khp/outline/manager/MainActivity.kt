@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PushPin
@@ -96,8 +97,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TimePicker
-import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
@@ -115,6 +114,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -125,8 +126,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
@@ -149,6 +152,8 @@ import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
+import com.khp.outline.manager.data.PREFS_NOTIF_OFF_REMINDER_SHOWN
+import com.khp.outline.manager.data.areAlertNotificationsEnabled
 import com.khp.outline.manager.data.canPostNotifications
 import com.khp.outline.manager.data.loadAutoBackupSettings
 import com.khp.outline.manager.data.saveAutoBackupSettings
@@ -198,9 +203,11 @@ import com.khp.outline.manager.ui.QrCode
 import com.khp.outline.manager.worker.AUTO_BACKUP_UNIQUE_WORK_NAME_2
 import com.khp.outline.manager.worker.cancelAutoBackup
 import com.khp.outline.manager.worker.cancelAutoBackupSecond
+import com.khp.outline.manager.worker.cancelDailySalesReport
 import com.khp.outline.manager.worker.rescheduleAutoBackup
 import com.khp.outline.manager.worker.scheduleAutoBackup
 import com.khp.outline.manager.worker.scheduleAutoBackups
+import com.khp.outline.manager.worker.scheduleDailySalesReport
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -453,6 +460,12 @@ private sealed interface Dialog {
     data class UpdateNoAsset(val release: AppUpdate.ReleaseInfo) : Dialog
     /** v1.0.7: bulk delete of expired keys (count shown first). */
     data class DeleteExpired(val serverId: String, val count: Int) : Dialog
+    /** v1.0.18 (item 7): bulk move — pick the destination server. */
+    data class MoveAllPick(val serverId: String) : Dialog
+    /** v1.0.18 (item 7): bulk move — confirm source -> destination. */
+    data class MoveAllConfirm(val sourceServerId: String, val targetServerId: String, val count: Int) : Dialog
+    /** v1.0.18 (item 7): bulk move — "12/23 moved" progress. */
+    data class MoveAllProgress(val sourceServerId: String, val targetServerId: String) : Dialog
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -476,6 +489,10 @@ private fun AppNav(
     val allSales by vm.allSales.collectAsState()
     // v1.0.16 (item 9): Exp toggle, for the QR / Change-server dialogs.
     val showExpSuffix by vm.showExpSuffix.collectAsState()
+    // v1.0.18 (item 3): a restored file's locked bot entries.
+    val pendingBackupSecrets by vm.pendingBackupSecrets.collectAsState()
+    // v1.0.18 (item 7): the bulk-move run (progress dialog).
+    val moveAllState by vm.moveAllState.collectAsState()
     // v1.0.9: the drawer totals line + unpaid-credit section read all sales.
     LaunchedEffect(Unit) { vm.loadAllSales() }
     val todayTotals = remember(allSales) {
@@ -845,6 +862,10 @@ private fun AppNav(
                     allKeys.count { it.serverId == d.serverId && it.expiresAtEpochMs != null && it.expiresAtEpochMs < now }
                 },
                 onDeleteExpired = { count -> dialog = Dialog.DeleteExpired(d.serverId, count) },
+                // v1.0.18 (item 7): key count for the "Move all keys"
+                // row (hidden when the server has no keys).
+                keyCount = allKeys.count { it.serverId == d.serverId },
+                onMoveAllKeys = { dialog = Dialog.MoveAllPick(d.serverId) },
             ) else dialog = Dialog.None
         }
         is Dialog.ServerBackup -> {
@@ -887,18 +908,65 @@ private fun AppNav(
             onDismiss = { dialog = Dialog.None },
             onConfirm = { vm.deleteExpiredKeys(d.serverId); dialog = Dialog.None },
         )
+        // v1.0.18 (item 7): bulk move — pick destination, confirm,
+        // then the progress dialog (driven by vm.moveAllState).
+        is Dialog.MoveAllPick -> {
+            val server = servers.firstOrNull { it.id == d.serverId }
+            if (server != null) MoveAllPickDialog(
+                sourceServer = server,
+                servers = servers,
+                onDismiss = { dialog = Dialog.None },
+                onPick = { targetId ->
+                    val count = allKeys.count { it.serverId == d.serverId }
+                    dialog = Dialog.MoveAllConfirm(d.serverId, targetId, count)
+                },
+            ) else dialog = Dialog.None
+        }
+        is Dialog.MoveAllConfirm -> {
+            val source = servers.firstOrNull { it.id == d.sourceServerId }
+            val target = servers.firstOrNull { it.id == d.targetServerId }
+            if (source != null && target != null) MoveAllConfirmDialog(
+                sourceName = source.displayName.ifBlank { source.serverName },
+                targetName = target.displayName.ifBlank { target.serverName },
+                count = d.count,
+                onDismiss = { dialog = Dialog.None },
+                onMove = {
+                    vm.startMoveAllKeys(d.sourceServerId, d.targetServerId)
+                    dialog = Dialog.MoveAllProgress(d.sourceServerId, d.targetServerId)
+                },
+            ) else dialog = Dialog.None
+        }
+        is Dialog.MoveAllProgress -> MoveAllProgressDialog(
+            state = moveAllState,
+            onDismiss = { dialog = Dialog.None },
+            onDone = { vm.clearMoveAllState(); dialog = Dialog.None },
+        )
         is Dialog.UpdateAvailable -> UpdateDialog(
             release = d.release,
             downloadState = downloadState,
             onDismiss = { dialog = Dialog.None },
             onUpdate = { vm.downloadUpdate(d.release) },
             onCloseAfterFailure = { vm.resetUpdateDownload(); dialog = Dialog.None },
+            // v1.0.18 (item 4): warn BEFORE downloading when the
+            // installed certificate differs from the releases.
+            needsMigration = vm.updateNeedsMigrationWarning(),
+            onBackupNow = { vm.backupNow() },
         )
         is Dialog.UpdateNoAsset -> UpdateNoAssetDialog(
             release = d.release,
             onDismiss = { dialog = Dialog.None },
         )
         Dialog.None -> Unit
+    }
+
+    // v1.0.18 (item 3): the backup-password dialog — a restored file
+    // carried locked bot entries the stored password could not open.
+    // It sits outside the Dialog switch: the ViewModel owns the state.
+    if (pendingBackupSecrets != null) {
+        BackupPasswordDialog(
+            onDismiss = { vm.clearPendingBackupSecrets() },
+            onUnlock = { password, onResult -> vm.unlockBackupSecrets(password, onResult) },
+        )
     }
 }
 
@@ -1067,7 +1135,9 @@ private fun DrawerContent(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onAllServers).padding(horizontal = 28.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.Search, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
+            // v1.0.18 (item 1): server-rack icon (option A) — the
+            // magnifier did not fit "All servers".
+            Icon(Icons.Filled.Dns, contentDescription = null, tint = KhpColors.OnSurfaceMuted)
             Spacer(Modifier.width(12.dp))
             Text(text = stringResource(R.string.all_servers), fontSize = 16.sp)
         }
@@ -1980,6 +2050,9 @@ private fun KeysScreen(
     // Sales summary (v1.0.7): TODAY ONLY, per server — today's recorded
     // sales; the Credit box stays the unpaid-credit filter.
     val todayTotals = remember(todaySales) { summarizeSales(todaySales) }
+    // v1.0.18 (item 9): the server header count — keys created 7+
+    // days ago with 0 usage (the TopAppBar shows it under the name).
+    val neverUsedKeys = remember(keys) { neverUsedCount(keys) }
     val pendingKeys = keys.filter { it.isCredit && it.paidAtEpochMs == null && it.priceKs != null }
     // v1.0.9: a key's creation time (for credit rows + the Paid marker)
     // comes from the cached entities — KeyRow itself carries none.
@@ -2030,6 +2103,19 @@ private fun KeysScreen(
                             Text(
                                 text = (if (status.isEmpty()) "" else "$status • ") +
                                     pluralStringResource(R.plurals.keys_count, keys.size, keys.size),
+                                fontSize = 12.sp,
+                                color = KhpColors.OnSurfaceMuted,
+                            )
+                        }
+                        // v1.0.18 (item 9): "3 keys never used" under
+                        // the server name (sample
+                        // v1018-advanced-2-more-sample.png) — only
+                        // when at least one key is never used.
+                        if (neverUsedKeys > 0) {
+                            Text(
+                                text = pluralStringResource(
+                                    R.plurals.never_used_count, neverUsedKeys, neverUsedKeys,
+                                ),
                                 fontSize = 12.sp,
                                 color = KhpColors.OnSurfaceMuted,
                             )
@@ -2135,8 +2221,16 @@ private fun KeysScreen(
                 UpdateBanner(
                     release = release,
                     onUpdate = {
-                        vm.downloadUpdate(release)
-                        onShowUpdate(release)
+                        // v1.0.18 (item 4): when the update cannot
+                        // install over the current app, open the dialog
+                        // FIRST (it warns + offers Backup now) — do not
+                        // start the download yet.
+                        if (vm.updateNeedsMigrationWarning()) {
+                            onShowUpdate(release)
+                        } else {
+                            vm.downloadUpdate(release)
+                            onShowUpdate(release)
+                        }
                     },
                     onDismiss = { vm.dismissUpdateBanner() },
                 )
@@ -3015,8 +3109,12 @@ private fun KeyRowCard(
                     )
                 }
                 val isUnpaidCredit = row.isCredit && row.paidAtEpochMs == null
-                val pills = remember(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled) {
-                    keyCardPills(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled)
+                // v1.0.18 (item 9): Never used — created 7+ days ago
+                // with 0 usage (pure check; no remember, so the day
+                // boundary is never stale across recompositions).
+                val neverUsed = isNeverUsed(row.createdAtEpochMs, row.trafficBytes)
+                val pills = remember(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled, neverUsed) {
+                    keyCardPills(isTelegram, isViber, isUnpaidCredit, row.movedFromServer, row.isDisabled, neverUsed)
                 }
                 if (pills.isNotEmpty() || gbOutDays != null) {
                     Spacer(Modifier.width(6.dp))
@@ -3051,6 +3149,15 @@ private fun KeyRowCard(
                         // (v1.0.15, sample v1015-off-pill-sample.png).
                         if (pills.contains(KeyCardPill.DISABLED)) {
                             DisabledBadge()
+                        }
+                        // Slot 5 (v1.0.18, item 9): Never used — grey
+                        // pill with white text (sample
+                        // v1018-advanced-2-more-sample.png).
+                        if (pills.contains(KeyCardPill.NEVER_USED)) {
+                            BadgePill(
+                                text = stringResource(R.string.never_used),
+                                containerColor = Color(0xFF616161), textColor = Color.White,
+                            )
                         }
                         // v1.0.16 (Phase 3, item 2): GB-out prediction —
                         // red "Runs out in ~N days" badge (today when
@@ -3100,22 +3207,27 @@ private fun KeyRowCard(
             }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // v1.0.18 (item 9): a never-used key reads
+                // "0 B / 400.0 GB - 7 days, no use" (sample
+                // v1018-advanced-2-more-sample.png).
+                val usageBase = if (row.dataLimitBytes != null) {
+                    stringResource(
+                        R.string.used_of_limit,
+                        UsageFormat.formatBytes(row.trafficBytes ?: 0L),
+                        UsageFormat.formatBytes(row.dataLimitBytes!!),
+                    )
+                } else {
+                    // v1.0.11: no-limit keys read the same way —
+                    // "0 B / No GB limit".
+                    stringResource(
+                        R.string.used_of_limit,
+                        UsageFormat.formatBytes(row.trafficBytes ?: 0L),
+                        stringResource(R.string.no_gb_limit),
+                    )
+                }
+                val neverUsedAge = neverUsedAgeText(row.createdAtEpochMs, row.trafficBytes)
                 Text(
-                    text = if (row.dataLimitBytes != null) {
-                        stringResource(
-                            R.string.used_of_limit,
-                            UsageFormat.formatBytes(row.trafficBytes ?: 0L),
-                            UsageFormat.formatBytes(row.dataLimitBytes!!),
-                        )
-                    } else {
-                        // v1.0.11: no-limit keys read the same way —
-                        // "0 B / No GB limit".
-                        stringResource(
-                            R.string.used_of_limit,
-                            UsageFormat.formatBytes(row.trafficBytes ?: 0L),
-                            stringResource(R.string.no_gb_limit),
-                        )
-                    },
+                    text = if (neverUsedAge != null) "$usageBase - $neverUsedAge" else usageBase,
                     color = KhpColors.OnSurfaceMuted, fontSize = 13.sp,
                     modifier = Modifier.weight(1f),
                 )
@@ -3516,6 +3628,255 @@ private fun MenuRow(text: String, textColor: Color, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(text = text, fontSize = 16.sp, color = textColor)
+    }
+}
+
+/**
+ * v1.0.18 (item 7): bulk move — pick the destination server. Same row
+ * style as [ChangeServerDialog] (current server greyed with "Current",
+ * tap a server to pick it — the confirm dialog is the safeguard, so
+ * there is no extra Next button here).
+ */
+@Composable
+private fun MoveAllPickDialog(
+    sourceServer: ServerEntity,
+    servers: List<ServerEntity>,
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = stringResource(R.string.move_all_keys),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.move_all_pick_destination),
+                    color = KhpColors.OnSurfaceMuted,
+                    fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                servers.forEachIndexed { index, server ->
+                    if (index > 0) Spacer(Modifier.height(8.dp))
+                    val isCurrent = server.id == sourceServer.id
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .then(
+                                if (isCurrent) Modifier
+                                else Modifier.border(1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(10.dp))
+                                    .clickable { onPick(server.id) },
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = server.displayName.ifBlank { server.serverName },
+                            fontSize = 16.sp,
+                            color = if (isCurrent) KhpColors.OnSurfaceMuted else KhpColors.OnBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isCurrent) {
+                            Text(
+                                text = stringResource(R.string.current),
+                                color = KhpColors.OnSurfaceMuted,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.cancel), color = KhpColors.Lime)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * v1.0.18 (item 7): bulk move — confirmation (sample
+ * v1018-advanced-3-detail-sample.png): "Move all keys", source ->
+ * destination chips, "23 keys will move.", "Name, password, expiry
+ * and GB stay the same.", "Sales stay on JP-FREE — no new sale.",
+ * Cancel / Move.
+ */
+@Composable
+private fun MoveAllConfirmDialog(
+    sourceName: String,
+    targetName: String,
+    count: Int,
+    onDismiss: () -> Unit,
+    onMove: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = stringResource(R.string.move_all_keys),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Box(
+                        modifier = Modifier.border(1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(text = sourceName, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text(text = "  →  ", fontSize = 16.sp, color = KhpColors.OnSurfaceMuted)
+                    Box(
+                        modifier = Modifier.border(1.dp, KhpColors.SurfaceHigh, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(text = targetName, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = pluralStringResource(R.plurals.move_all_count, count, count),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.move_all_same),
+                    fontSize = 13.sp,
+                    color = KhpColors.OnSurfaceMuted,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.move_all_sales_stay, sourceName),
+                    fontSize = 13.sp,
+                    color = KhpColors.OnSurfaceMuted,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.cancel), color = KhpColors.Lime)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onMove,
+                        colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                    ) { Text(stringResource(R.string.move), fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * v1.0.18 (item 7): bulk move — progress. While the run is going the
+ * dialog shows "12/23 moved" with a progress bar and no buttons (the
+ * run continues in the ViewModel even if the dialog is dismissed).
+ * When finished it shows the final count — or "Stopped at <key>" in
+ * red when a failure stopped the run (already-moved keys stay moved)
+ * — with a Done button.
+ */
+@Composable
+private fun MoveAllProgressDialog(
+    state: MainViewModel.MoveAllState?,
+    onDismiss: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val moved = state?.moved ?: 0
+    val total = state?.total ?: 0
+    val finished = state?.finished == true
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = KhpColors.Surface),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = stringResource(R.string.move_all_keys),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = stringResource(R.string.move_all_moved, moved, total),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { if (total > 0) moved.toFloat() / total.toFloat() else 0f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = KhpColors.Lime,
+                    trackColor = KhpColors.SurfaceHigh,
+                    drawStopIndicator = {},
+                )
+                if (finished) {
+                    Spacer(Modifier.height(12.dp))
+                    if (state?.failedKeyName != null) {
+                        Text(
+                            text = stringResource(R.string.move_all_stopped_at, state.failedKeyName),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KhpColors.Red,
+                            textAlign = TextAlign.Center,
+                        )
+                    } else {
+                        Text(
+                            text = pluralStringResource(R.plurals.move_all_done, moved, moved),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KhpColors.Lime,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Button(
+                            onClick = onDone,
+                            colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+                        ) { Text(stringResource(R.string.ok), fontWeight = FontWeight.Bold) }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4495,7 +4856,11 @@ private fun AboutDialog(
  *  Update / Later; while downloading it shows a linear progress bar +
  *  percent and cannot be dismissed; on failure it shows a short error
  *  with a Close button; on success the Activity fires the system install
- *  prompt and dismisses the dialog (see AppNav). */
+ *  prompt and dismisses the dialog (see AppNav).
+ *  v1.0.18 (item 4): [needsMigration] — the installed app was signed
+ *  with a different certificate than the releases, so the update
+ *  cannot install over it: the dialog warns BEFORE downloading and
+ *  offers [onBackupNow] (backup → uninstall → install → restore). */
 @Composable
 private fun UpdateDialog(
     release: AppUpdate.ReleaseInfo,
@@ -4503,6 +4868,8 @@ private fun UpdateDialog(
     onDismiss: () -> Unit,
     onUpdate: () -> Unit,
     onCloseAfterFailure: () -> Unit,
+    needsMigration: Boolean = false,
+    onBackupNow: (() -> Unit)? = null,
 ) {
     val downloading = downloadState is UpdateDownloadState.Downloading
     val failed = downloadState is UpdateDownloadState.Failed
@@ -4553,6 +4920,26 @@ private fun UpdateDialog(
                         )
                     }
                     else -> {
+                        // v1.0.18 (item 4): migration warning FIRST —
+                        // before the notes, before the download.
+                        if (needsMigration) {
+                            Text(
+                                stringResource(R.string.update_migration_warning),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = KhpColors.Red,
+                            )
+                            if (onBackupNow != null) {
+                                OutlinedButton(
+                                    onClick = onBackupNow,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        stringResource(R.string.auto_backup_now),
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
                         if (notes.isNotBlank()) {
                             Text(notes, fontSize = 14.sp)
                         }
@@ -4680,6 +5067,10 @@ private fun ServerMenuDialog(
     // removed top ⋮ menu — same confirm dialog, count shown first.
     expiredCount: Int = 0,
     onDeleteExpired: (Int) -> Unit = {},
+    // v1.0.18 (item 7): "Move all keys" — only shown when this server
+    // HAS keys (keyCount > 0).
+    keyCount: Int = 0,
+    onMoveAllKeys: () -> Unit = {},
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -4724,6 +5115,11 @@ private fun ServerMenuDialog(
                 // exactly as the old menu did.
                 if (expiredCount > 0) {
                     MenuRow(text = stringResource(R.string.delete_expired_keys), textColor = KhpColors.OnBackground, onClick = { onDeleteExpired(expiredCount) })
+                }
+                // v1.0.18 (item 7): Move all keys — only when the
+                // server has keys to move.
+                if (keyCount > 0) {
+                    MenuRow(text = stringResource(R.string.move_all_keys), textColor = KhpColors.OnBackground, onClick = onMoveAllKeys)
                 }
                 MenuRow(text = stringResource(R.string.delete), textColor = KhpColors.Red, onClick = onDeleteServer)
             }
@@ -5087,6 +5483,27 @@ private fun SettingsScreen(
             // Android 13+: turning it on without the permission asks
             // for it first, and the toggle stays off if denied.
             Text(stringResource(R.string.alerts_title), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            // v1.0.18 (item 5): one-time notice — the alerts below
+            // cannot reach the user while notifications are off
+            // (permission denied or system notifications disabled).
+            // Shown once: the flag is stamped the first time it
+            // appears, so it never nags.
+            val notifOffReminderShown = remember {
+                context.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+                    .getBoolean(PREFS_NOTIF_OFF_REMINDER_SHOWN, false)
+            }
+            if (!areAlertNotificationsEnabled(context) && !notifOffReminderShown) {
+                LaunchedEffect(Unit) {
+                    context.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+                        .edit().putBoolean(PREFS_NOTIF_OFF_REMINDER_SHOWN, true).apply()
+                }
+                Text(
+                    text = stringResource(R.string.alerts_notif_off),
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    color = KhpColors.Amber,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
             val leakAlertsEnabled by vm.leakAlertsEnabled.collectAsState()
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.weight(1f)) {
@@ -5171,8 +5588,54 @@ private fun SettingsScreen(
                             save(settings.copy(enabled = want))
                             // v1.0.17 (item 2): enabling schedules BOTH
                             // times (Time 2 only when set); disabling
-                            // cancels both.
-                            if (want) scheduleAutoBackups(context, settings) else cancelAutoBackup(context)
+                            // cancels both. v1.0.18 (item 8): enabling
+                            // also (re-)schedules the midnight sales
+                            // report when its toggle is on; disabling
+                            // cancels the report too (no daily backup =
+                            // no report).
+                            if (want) {
+                                scheduleAutoBackups(context, settings)
+                                if (settings.dailySalesReport) scheduleDailySalesReport(context)
+                            } else {
+                                cancelAutoBackup(context)
+                                cancelDailySalesReport(context)
+                            }
+                        },
+                    )
+                }
+                // v1.0.18 (item 6): Backup on key change — a separate
+                // toggle under the daily one; default ON. The worker
+                // only runs while the daily toggle above is ON and a
+                // bot is configured.
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.backup_on_key_change), fontSize = 16.sp)
+                        Text(stringResource(R.string.backup_on_key_change_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                    }
+                    Switch(
+                        checked = settings.backupOnKeyChange,
+                        onCheckedChange = { want -> save(settings.copy(backupOnKeyChange = want)) },
+                    )
+                }
+                // v1.0.18 (item 8): Daily sales report — a separate
+                // toggle; default OFF. Scheduling happens in
+                // scheduleDailySalesReport below (only while the daily
+                // toggle above is ON); turning it off cancels the
+                // midnight work.
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.daily_sales_report), fontSize = 16.sp)
+                        Text(stringResource(R.string.daily_sales_report_hint), fontSize = 13.sp, color = KhpColors.OnSurfaceMuted)
+                    }
+                    Switch(
+                        checked = settings.dailySalesReport,
+                        onCheckedChange = { want ->
+                            save(settings.copy(dailySalesReport = want))
+                            // Only schedule while the daily backup is
+                            // ON (the worker no-ops otherwise); turning
+                            // the daily toggle on later re-schedules it.
+                            if (want && settings.enabled) scheduleDailySalesReport(context)
+                            else if (!want) cancelDailySalesReport(context)
                         },
                     )
                 }
@@ -5243,20 +5706,21 @@ private fun SettingsScreen(
                         )
                     }
                     Text(
-                        String.format(Locale.US, "%02d:00", settings.backupHour),
+                        formatBackupTime12Hour(settings.backupHour, settings.backupMinute),
                         fontSize = 16.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
                     )
                 }
                 if (showBackupHourPicker) {
                     BackupHourPickerDialog(
                         currentHour = settings.backupHour,
+                        currentMinute = settings.backupMinute,
                         onDismiss = { showBackupHourPicker = false },
-                        onConfirm = { hour ->
+                        onConfirm = { hour, minute ->
                             showBackupHourPicker = false
-                            if (hour != settings.backupHour) {
-                                val next = settings.copy(backupHour = hour)
+                            if (hour != settings.backupHour || minute != settings.backupMinute) {
+                                val next = settings.copy(backupHour = hour, backupMinute = minute)
                                 save(next)
-                                if (next.enabled) rescheduleAutoBackup(context, hour)
+                                if (next.enabled) rescheduleAutoBackup(context, hour, minute = minute)
                             }
                         },
                     )
@@ -5281,7 +5745,9 @@ private fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = settings.backupHour2?.let { String.format(Locale.US, "%02d:00", it) }
+                        text = settings.backupHour2?.let {
+                            formatBackupTime12Hour(it, settings.backupMinute2 ?: 0)
+                        }
                             ?: stringResource(R.string.backup_time_not_set),
                         fontSize = 16.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
                     )
@@ -5289,15 +5755,16 @@ private fun SettingsScreen(
                 if (showBackupHour2Picker) {
                     BackupHourPickerDialog(
                         currentHour = settings.backupHour2 ?: settings.backupHour,
+                        currentMinute = settings.backupMinute2 ?: settings.backupMinute,
                         onDismiss = { showBackupHour2Picker = false },
-                        onConfirm = { hour ->
+                        onConfirm = { hour, minute ->
                             showBackupHour2Picker = false
-                            if (hour != settings.backupHour2) {
-                                val next = settings.copy(backupHour2 = hour)
+                            if (hour != settings.backupHour2 || minute != settings.backupMinute2) {
+                                val next = settings.copy(backupHour2 = hour, backupMinute2 = minute)
                                 save(next)
                                 if (next.enabled) {
                                     rescheduleAutoBackup(
-                                        context, hour, AUTO_BACKUP_UNIQUE_WORK_NAME_2,
+                                        context, hour, AUTO_BACKUP_UNIQUE_WORK_NAME_2, minute,
                                     )
                                 }
                             }
@@ -5386,6 +5853,27 @@ private fun SettingsScreen(
                     fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                // v1.0.18 (item 3): the BACKUP password — locks the bot
+                // tokens + chat IDs inside every backup file (per-server,
+                // combined, and manual exports). Blank = no secrets in
+                // the file. Restore asks for this password when it is
+                // not stored (e.g. after reinstall); a forgotten
+                // password only loses the tokens, never the keys.
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = settings.backupPassword,
+                    onValueChange = { save(settings.copy(backupPassword = it)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.backup_password)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                )
+                Text(
+                    text = stringResource(R.string.backup_password_hint),
+                    fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
             Spacer(Modifier.height(16.dp))
             Text(stringResource(R.string.about), fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -5453,34 +5941,72 @@ private fun SettingsScreen(
 }
 
 /**
- * v1.0.16 (Phase 2, item 2): pick the daily backup hour. Material3
- * TimePicker, 24-hour clock, hour only — the minutes are fixed at
- * :00 (said in the dialog text) and ignored on confirm.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-/**
- * v1.0.16: hour picker for the daily backup time (minutes fixed at
- * :00). v1.0.17 (item 2): [onClear] adds a "Not set" button (Time 2
- * only) that clears the second time instead of picking an hour.
+ * v1.0.18 (item 2): phone-style backup time picker — big hour and
+ * minute boxes (tap a box to edit it), AM/PM pills, any minute.
+ * Replaces the v1.0.16 Material3 clock dial (hour only, minutes
+ * fixed at :00). Sample: v1018-backup-time-picker-sample.png.
+ * [onConfirm] gets 24-hour hour (0-23) + minute (0-59).
  */
 @Composable
 private fun BackupHourPickerDialog(
     currentHour: Int,
+    currentMinute: Int = 0,
     onDismiss: () -> Unit,
-    onConfirm: (Int) -> Unit,
+    onConfirm: (Int, Int) -> Unit,
     onClear: (() -> Unit)? = null,
 ) {
-    val state = rememberTimePickerState(
-        initialHour = currentHour.coerceIn(0, 23),
-        initialMinute = 0,
-        is24Hour = true,
-    )
+    val hour24 = currentHour.coerceIn(0, 23)
+    val initialHour12 = (hour24 % 12).let { if (it == 0) 12 else it }
+    val initialMinute = currentMinute.coerceIn(0, 59)
+    var hourValue by remember { mutableStateOf(TextFieldValue(initialHour12.toString())) }
+    var minuteValue by remember {
+        mutableStateOf(TextFieldValue(String.format(Locale.US, "%02d", initialMinute)))
+    }
+    var isPm by remember { mutableStateOf(hour24 >= 12) }
+    // Sample: the minute box is the highlighted (active) field.
+    var editingMinute by remember { mutableStateOf(true) }
+    val hourFocus = remember { FocusRequester() }
+    val minuteFocus = remember { FocusRequester() }
+
+    fun digitsOnly(value: TextFieldValue, maxLen: Int): TextFieldValue {
+        val digits = value.text.filter { it.isDigit() }.take(maxLen)
+        return value.copy(text = digits, selection = TextRange(digits.length))
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.backup_time), fontWeight = FontWeight.Bold) },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                TimePicker(state = state)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TimeNumberBox(
+                        value = hourValue,
+                        onValueChange = { hourValue = digitsOnly(it, 2) },
+                        active = !editingMinute,
+                        isMinuteBox = false,
+                        onActiveChange = { editingMinute = it },
+                        focusRequester = hourFocus,
+                    )
+                    Text(
+                        ":",
+                        fontSize = 44.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    TimeNumberBox(
+                        value = minuteValue,
+                        onValueChange = { minuteValue = digitsOnly(it, 2) },
+                        active = editingMinute,
+                        isMinuteBox = true,
+                        onActiveChange = { editingMinute = it },
+                        focusRequester = minuteFocus,
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AmPmPill(selected = !isPm, label = "AM", onClick = { isPm = false })
+                    AmPmPill(selected = isPm, label = "PM", onClick = { isPm = true })
+                }
+                Spacer(Modifier.height(16.dp))
                 Text(
                     stringResource(R.string.backup_time_minutes_note),
                     fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
@@ -5489,7 +6015,12 @@ private fun BackupHourPickerDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(state.hour) },
+                onClick = {
+                    val h12 = hourValue.text.toIntOrNull()?.coerceIn(1, 12) ?: initialHour12
+                    val m = minuteValue.text.toIntOrNull()?.coerceIn(0, 59) ?: initialMinute
+                    val h24 = (h12 % 12) + if (isPm) 12 else 0
+                    onConfirm(h24, m)
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
             ) { Text(stringResource(R.string.save), fontWeight = FontWeight.Bold) }
         },
@@ -5501,6 +6032,128 @@ private fun BackupHourPickerDialog(
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
             }
         },
+    )
+}
+
+/** v1.0.18 (item 2): one big hour/minute box in the time picker. */
+@Composable
+private fun TimeNumberBox(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    active: Boolean,
+    isMinuteBox: Boolean,
+    onActiveChange: (Boolean) -> Unit,
+    focusRequester: FocusRequester,
+) {
+    Box(
+        modifier = Modifier
+            .size(width = 104.dp, height = 88.dp)
+            .background(
+                if (active) Color(0xFF7C6FF0) else KhpColors.SurfaceHigh,
+                RoundedCornerShape(16.dp),
+            )
+            .clickable {
+                onActiveChange(isMinuteBox)
+                focusRequester.requestFocus()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier
+                .focusRequester(focusRequester)
+                .onFocusChanged { if (it.isFocused) onActiveChange(isMinuteBox) },
+            textStyle = TextStyle(
+                fontSize = 48.sp, fontWeight = FontWeight.Bold,
+                color = Color.White, textAlign = TextAlign.Center,
+            ),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+        )
+    }
+}
+
+/** v1.0.18 (item 2): one AM/PM pill in the time picker. */
+@Composable
+private fun AmPmPill(selected: Boolean, label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(width = 84.dp, height = 44.dp)
+            .background(
+                if (selected) KhpColors.Lime else Color.Transparent,
+                RoundedCornerShape(22.dp),
+            )
+            .then(
+                if (!selected) Modifier.border(1.dp, KhpColors.OnSurfaceMuted, RoundedCornerShape(22.dp))
+                else Modifier,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            color = if (selected) Color.Black else KhpColors.OnSurfaceMuted,
+        )
+    }
+}
+
+/**
+ * v1.0.18 (item 3): unlock a restored backup file's locked bot
+ * entries. The keys and sales already restored — only the bot tokens
+ * + chat IDs are locked. A wrong password shows the error and keeps
+ * the dialog open; Cancel skips the tokens (they can be re-entered
+ * in Settings any time).
+ */
+@Composable
+private fun BackupPasswordDialog(
+    onDismiss: () -> Unit,
+    onUnlock: (String, (Boolean) -> Unit) -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    var wrong by remember { mutableStateOf(false) }
+    var unlocking by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.backup_password_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.backup_password_restore_hint),
+                    fontSize = 14.sp, color = KhpColors.OnSurfaceMuted,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; wrong = false },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.backup_password)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                )
+                if (wrong) {
+                    Text(
+                        stringResource(R.string.backup_password_wrong),
+                        color = KhpColors.Red, fontSize = 14.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (password.isBlank() || unlocking) return@Button
+                    unlocking = true
+                    onUnlock(password) { ok ->
+                        unlocking = false
+                        if (!ok) wrong = true
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
+            ) { Text(stringResource(R.string.backup_password_unlock), fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 

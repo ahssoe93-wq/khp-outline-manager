@@ -86,6 +86,49 @@ object TelegramSender {
         }
     }
 
+    /**
+     * v1.0.18 (item 8): send a plain TEXT message ([text]) to [chatId]
+     * via the Bot API `sendMessage` — the daily sales report. Same
+     * plain-[HttpURLConnection] JSON POST as the document sender above,
+     * no new dependency. Returns true only on HTTP 200 with `"ok": true`.
+     */
+    fun sendMessage(
+        botToken: String,
+        chatId: String,
+        text: String,
+        baseUrl: String = "https://api.telegram.org",
+    ): TelegramSendResult {
+        if (botToken.isBlank() || chatId.isBlank() || text.isBlank()) {
+            return TelegramSendResult.InvalidInput
+        }
+        val body = JSONObject()
+            .put("chat_id", chatId)
+            .put("text", text)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val url = URL("${baseUrl.trimEnd('/')}/bot$botToken/sendMessage")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Content-Length", body.size.toString())
+        }
+        return try {
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) return TelegramSendResult.HttpError(code)
+            val response = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val ok = runCatching { JSONObject(response).optBoolean("ok", false) }.getOrDefault(false)
+            if (ok) TelegramSendResult.Success else TelegramSendResult.HttpError(code)
+        } catch (e: IOException) {
+            TelegramSendResult.NetworkError
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun buildMultipart(
         boundary: String,
         chatId: String,

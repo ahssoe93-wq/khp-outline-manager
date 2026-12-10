@@ -12,15 +12,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.khp.outline.manager.api.ApiError
 import com.khp.outline.manager.data.AutoBackupSettings
+import com.khp.outline.manager.data.ApkSignature
 import com.khp.outline.manager.data.BackupCodec
+import com.khp.outline.manager.data.BackupSecrets
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.ServerEntity
 import com.khp.outline.manager.data.SharedPrefsAlertLastSentStore
 import com.khp.outline.manager.data.UpdateChecker
 import com.khp.outline.manager.data.UsageSampleEntity
+import com.khp.outline.manager.data.decryptBackupSecrets
+import com.khp.outline.manager.data.encryptedBackupSecretsFor
 import com.khp.outline.manager.data.loadAutoBackupSettings
 import com.khp.outline.manager.data.postKeyAlertNotification
+import com.khp.outline.manager.data.saveAutoBackupSettings
 import com.khp.outline.manager.domain.AlertKind
 import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.BulkCreateResult
@@ -31,6 +36,7 @@ import com.khp.outline.manager.domain.UsageAlertReason
 import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.domain.UsageSamplePoint
 import com.khp.outline.manager.domain.UsageSnapshot
+import com.khp.outline.manager.domain.daysBetween
 import com.khp.outline.manager.domain.checkLeaks
 import com.khp.outline.manager.domain.classifyRefreshError
 import com.khp.outline.manager.domain.dayStartMs
@@ -58,6 +64,7 @@ import com.khp.outline.manager.widget.refreshKhpWidget
 import com.khp.outline.manager.worker.COMBINED_BACKUP_SERVER_NAME
 import com.khp.outline.manager.worker.PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS
 import com.khp.outline.manager.worker.cancelServerHealth
+import com.khp.outline.manager.worker.requestKeyChangeBackup
 import com.khp.outline.manager.worker.scheduleServerHealth
 import com.khp.outline.manager.worker.sendAllServerBackups
 import com.khp.outline.manager.worker.updateWidgetReachability
@@ -119,15 +126,15 @@ fun isUpdateBannerVisible(release: AppUpdate.ReleaseInfo?, dismissed: Boolean): 
 /**
  * v1.0.14: the visible pills on a key card, in FIXED slot order —
  * slot 1 TG/VB, slot 2 Credit (unpaid only), slot 3 'FROM …',
- * slot 4 Disabled. v1.0.16: the card renders ONLY the pills that are
- * present, packed close together — the old invisible placeholder
- * pills left a big empty gap between two visible pills (TG in slot 1
- * and OFF in slot 4, with two invisible pills between them). The
- * group is right-aligned, so a pill's position against the card's
- * right edge never moves — a Credit-only card still shows Credit in
- * its usual place.
+ * slot 4 Disabled, slot 5 Never used. v1.0.16: the card renders ONLY
+ * the pills that are present, packed close together — the old
+ * invisible placeholder pills left a big empty gap between two
+ * visible pills (TG in slot 1 and OFF in slot 4, with two invisible
+ * pills between them). The group is right-aligned, so a pill's
+ * position against the card's right edge never moves — a Credit-only
+ * card still shows Credit in its usual place.
  */
-enum class KeyCardPill { TG, VB, CREDIT, MOVED_FROM, DISABLED }
+enum class KeyCardPill { TG, VB, CREDIT, MOVED_FROM, DISABLED, NEVER_USED }
 
 /** v1.0.14: pure slot order for [keyCardPills] — the card renders this list. */
 fun keyCardPills(
@@ -136,13 +143,56 @@ fun keyCardPills(
     isUnpaidCredit: Boolean,
     movedFromServer: String?,
     isDisabled: Boolean,
+    /** v1.0.18 (item 9): the key is never used (see [isNeverUsed]). */
+    isNeverUsed: Boolean = false,
 ): List<KeyCardPill> = buildList {
     if (isTelegram) add(KeyCardPill.TG)
     else if (isViber) add(KeyCardPill.VB)
     if (isUnpaidCredit) add(KeyCardPill.CREDIT)
     if (movedFromServer != null) add(KeyCardPill.MOVED_FROM)
     if (isDisabled) add(KeyCardPill.DISABLED)
+    if (isNeverUsed) add(KeyCardPill.NEVER_USED)
 }
+
+/**
+ * v1.0.18 (item 9): the "Never used" age — a key counts as never used
+ * once it is 7+ days old with 0 usage.
+ */
+const val NEVER_USED_MIN_DAYS = 7
+
+/**
+ * v1.0.18 (item 9): true when the key was created 7+ days ago and has
+ * used 0 bytes. Null creation time = no pill (the age is unknown);
+ * null usage = no pill (the server reported nothing — unknown, not 0).
+ */
+fun isNeverUsed(
+    createdAtEpochMs: Long?,
+    trafficBytes: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    val created = createdAtEpochMs ?: return false
+    val used = trafficBytes ?: return false
+    if (used != 0L) return false
+    return daysBetween(created, nowMs) >= NEVER_USED_MIN_DAYS
+}
+
+/**
+ * v1.0.18 (item 9): the usage-line suffix for a never-used key —
+ * "7 days, no use" — null when the key is not never-used.
+ */
+fun neverUsedAgeText(
+    createdAtEpochMs: Long?,
+    trafficBytes: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+): String? {
+    if (!isNeverUsed(createdAtEpochMs, trafficBytes, nowMs)) return null
+    val days = daysBetween(createdAtEpochMs!!, nowMs)
+    return "$days days, no use"
+}
+
+/** v1.0.18 (item 9): how many rows of a server are never used — the server header count. */
+fun neverUsedCount(rows: List<KeyRow>, nowMs: Long = System.currentTimeMillis()): Int =
+    rows.count { isNeverUsed(it.createdAtEpochMs, it.trafficBytes, nowMs) }
 
 /**
  * v1.0.14: what a MANUAL update check does with its result — shared
@@ -183,6 +233,23 @@ const val PREFS_SHOW_EXP_SUFFIX = "show_exp_suffix"
  * fixed-size sideways-scrolling tabs. Pure, unit-tested.
  */
 fun tabsUseEqualWidth(pinnedCount: Int): Boolean = pinnedCount in 2..4
+
+/**
+ * v1.0.18 (item 2): phone-style 12-hour time text — "11:30 AM",
+ * "12:00 AM", "1:05 PM". Hour 0-23 + minute 0-59 in, clamped;
+ * the hour shows without a leading zero (like the phone clock),
+ * the minute zero-padded. Pure, unit-tested.
+ */
+fun formatBackupTime12Hour(hour: Int, minute: Int): String {
+    val h = hour.coerceIn(0, 23)
+    val m = minute.coerceIn(0, 59)
+    val hour12 = when (val v = h % 12) {
+        0 -> 12
+        else -> v
+    }
+    val amPm = if (h < 12) "AM" else "PM"
+    return String.format(java.util.Locale.US, "%d:%02d %s", hour12, m, amPm)
+}
 
 /**
  * v1.0.15 (item 8): restore the last-selected server ONLY if that
@@ -680,6 +747,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshKhpWidget(getApplication())
     }
 
+    /**
+     * v1.0.18 (item 6): a key was created / deleted / renewed / moved —
+     * queue the batched backup-on-key-change send (2 minutes after the
+     * last change). The worker re-checks the toggle; this is a no-op
+     * when the feature is off. Runs on IO (encrypted-prefs load).
+     */
+    private fun notifyKeyChanged() {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { requestKeyChangeBackup(app) }
+        }
+    }
+
     private var keysJob: kotlinx.coroutines.Job? = null
 
     init {
@@ -919,6 +999,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 loadSalesToday(serverId)
                 notifyWidgetChanged()
+                // v1.0.18 (item 6): a key was created — queue the
+                // batched backup send.
+                notifyKeyChanged()
                 onCreated?.invoke(row)
             } else {
                 _toast.emit(ToastMsg(R.string.error_create_key))
@@ -1012,6 +1095,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // already inserted into the cache; this is the only reload).
             repo.refreshServer(serverId)
             _isCreatingKey.value = false
+            // v1.0.18 (item 6): keys were created — one batched
+            // backup send for the whole run, not one per key.
+            if (created > 0) notifyKeyChanged()
             onDone?.invoke(BulkCreateResult(created, plan.skipped, failed))
         }
     }
@@ -1096,6 +1182,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             loadSalesToday(serverId)
+            // v1.0.18 (item 6): a renewal is a key change — queue the
+            // batched backup send.
+            if (ok && renewalPreset != null) notifyKeyChanged()
             if (!ok) {
                 _toast.emit(ToastMsg(R.string.error_generic))
             } else if (renewalPreset != null) {
@@ -1171,8 +1260,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteKey(serverId: String, keyId: String) {
         viewModelScope.launch {
-            if (repo.deleteKey(serverId, keyId)) _toast.emit(ToastMsg(R.string.key_deleted))
-            else _toast.emit(ToastMsg(R.string.error_delete))
+            val deleted = repo.deleteKey(serverId, keyId)
+            if (deleted) {
+                _toast.emit(ToastMsg(R.string.key_deleted))
+                // v1.0.18 (item 6): a key was deleted — queue the
+                // batched backup send.
+                notifyKeyChanged()
+            } else _toast.emit(ToastMsg(R.string.error_delete))
             // v1.0.16 (Phase 3, item 4): deleting a key undoes its sale
             // rows, so today's widget totals change.
             notifyWidgetChanged()
@@ -1192,7 +1286,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (repo.deleteKey(serverId, keyId)) deleted++
             }
             refreshServer(serverId)
-            if (deleted > 0) _toast.emit(ToastMsg(R.string.selected_deleted, listOf(deleted)))
+            if (deleted > 0) {
+                // v1.0.18 (item 6): keys were deleted — one batched
+                // backup send for the whole run.
+                notifyKeyChanged()
+                _toast.emit(ToastMsg(R.string.selected_deleted, listOf(deleted)))
+            }
             else _toast.emit(ToastMsg(R.string.error_delete))
         }
     }
@@ -1223,6 +1322,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     refreshServer(serverId)
                     _selectedServerId.value = targetServerId
                     loadSalesToday(targetServerId)
+                    // v1.0.18 (item 6): a key was moved — queue the
+                    // batched backup send.
+                    notifyKeyChanged()
                     _toast.emit(
                         ToastMsg(
                             R.string.key_moved,
@@ -1245,6 +1347,59 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * v1.0.18 (item 7): the bulk-move run — null = no run in progress.
+     * [failedKeyName] non-null = the run stopped on that key (the keys
+     * already moved stay moved); [finished] = the run is over, success
+     * or stop. The dialog reads this flow for the "12/23 moved"
+     * progress.
+     */
+    data class MoveAllState(
+        val moved: Int,
+        val total: Int,
+        val finished: Boolean,
+        val failedKeyName: String? = null,
+    )
+
+    private val _moveAllState = MutableStateFlow<MoveAllState?>(null)
+    val moveAllState: StateFlow<MoveAllState?> = _moveAllState.asStateFlow()
+
+    /** v1.0.18 (item 7): move ALL keys of one server to another. One run at a time. */
+    fun startMoveAllKeys(sourceServerId: String, targetServerId: String) {
+        if (_moveAllState.value?.finished == false) return
+        viewModelScope.launch {
+            _moveAllState.value = MoveAllState(moved = 0, total = 0, finished = false)
+            val outcome = repo.moveAllKeys(sourceServerId, targetServerId) { moved, total ->
+                _moveAllState.value = MoveAllState(moved = moved, total = total, finished = false)
+            }
+            refreshServer(sourceServerId)
+            refreshServer(targetServerId)
+            // v1.0.18 (item 6): keys were moved — queue the batched
+            // backup send.
+            if (outcome.moved > 0) notifyKeyChanged()
+            _moveAllState.value = MoveAllState(
+                moved = outcome.moved, total = outcome.total,
+                finished = true, failedKeyName = outcome.failedKeyName,
+            )
+            if (outcome.failedKeyName != null) {
+                _toast.emit(ToastMsg(R.string.move_all_stopped_at, listOf(outcome.failedKeyName)))
+            } else if (outcome.moved > 0) {
+                _toast.emit(
+                    ToastMsg(
+                        if (outcome.moved == 1) R.string.move_all_done_one
+                        else R.string.move_all_done_many,
+                        listOf(outcome.moved),
+                    ),
+                )
+            }
+        }
+    }
+
+    /** v1.0.18 (item 7): clear the bulk-move state (dialog dismissed). */
+    fun clearMoveAllState() {
+        _moveAllState.value = null
+    }
+
     /** v1.0.7: delete ONLY the expired keys of one server. Returns the count. */
     fun deleteExpiredKeys(serverId: String) {
         viewModelScope.launch {
@@ -1257,7 +1412,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (repo.deleteKey(serverId, key.keyId)) deleted++
             }
             refreshServer(serverId)
-            if (deleted > 0) _toast.emit(ToastMsg(R.string.expired_deleted, listOf(deleted)))
+            if (deleted > 0) {
+                // v1.0.18 (item 6): expired keys were deleted — one
+                // batched backup send for the whole run.
+                notifyKeyChanged()
+                _toast.emit(ToastMsg(R.string.expired_deleted, listOf(deleted)))
+            }
             else _toast.emit(ToastMsg(R.string.no_expired_keys))
         }
     }
@@ -1326,8 +1486,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportBackup(uri: Uri) {
         viewModelScope.launch {
             try {
+                val app = getApplication<Application>()
                 val (servers, skipped) = repo.buildFullBackup()
-                val json = BackupCodec.exportFull(servers)
+                // v1.0.18 (item 3): lock the bot entries into the file
+                // with the backup password (null = no password set).
+                val secrets = runCatching {
+                    encryptedBackupSecretsFor(loadAutoBackupSettings(app))
+                }.getOrNull()
+                val json = BackupCodec.exportFull(servers, secrets)
                 getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                 }
@@ -1374,6 +1540,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 ),
                             )
                         }
+                        // v1.0.18 (item 3): the file may carry locked
+                        // bot entries. Try the stored backup password
+                        // first (same-device restore); when it does not
+                        // unlock, the UI asks the user for the password.
+                        file.backupSecrets?.let { encrypted ->
+                            val app = getApplication<Application>()
+                            val settings = runCatching {
+                                loadAutoBackupSettings(app)
+                            }.getOrNull()
+                            val recovered = settings?.let {
+                                decryptBackupSecrets(it.backupPassword, encrypted)
+                            }
+                            if (recovered != null) {
+                                if (settings.sendTargets().isEmpty()) {
+                                    saveAutoBackupSettings(app, settings.copy(entries = recovered))
+                                }
+                                _toast.emit(ToastMsg(R.string.backup_bots_restored))
+                            } else {
+                                _pendingBackupSecrets.value = encrypted
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -1386,7 +1573,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun exportSingleServer(uri: Uri, serverId: String) {
         viewModelScope.launch {
             try {
-                val json = repo.exportSingleServerBackup(serverId)
+                val app = getApplication<Application>()
+                // v1.0.18 (item 3): lock the bot entries into the file
+                // with the backup password (null = no password set).
+                val secrets = runCatching {
+                    encryptedBackupSecretsFor(loadAutoBackupSettings(app))
+                }.getOrNull()
+                val json = repo.exportSingleServerBackup(serverId, secrets)
                 if (json == null) {
                     _toast.emit(ToastMsg(R.string.backup_import_failed))
                     return@launch
@@ -1438,6 +1631,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * v1.0.18 (item 3): a restored file's locked bot entries that the
+     * stored backup password could not unlock — the UI shows the
+     * password dialog while this is non-null. Null = nothing pending.
+     */
+    private val _pendingBackupSecrets = MutableStateFlow<BackupSecrets.Encrypted?>(null)
+    val pendingBackupSecrets: StateFlow<BackupSecrets.Encrypted?> = _pendingBackupSecrets.asStateFlow()
+
+    /** v1.0.18 (item 3): dismiss the backup-password dialog without unlocking. */
+    fun clearPendingBackupSecrets() {
+        _pendingBackupSecrets.value = null
+    }
+
+    /**
+     * v1.0.18 (item 3): unlock the pending backup secrets with the
+     * password the user typed. On success the bot entries are saved
+     * (only when nothing complete is configured yet — never clobber
+     * existing bots) and the password is stored for future exports;
+     * [onResult] gets true. A wrong password gets false (the dialog
+     * shows the error and stays open). PBKDF2 runs off the main thread.
+     */
+    fun unlockBackupSecrets(password: String, onResult: (Boolean) -> Unit) {
+        val encrypted = _pendingBackupSecrets.value ?: run {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.Default) {
+                decryptBackupSecrets(password, encrypted)
+            }
+            if (entries == null) {
+                onResult(false)
+                return@launch
+            }
+            val app = getApplication<Application>()
+            val settings = runCatching { loadAutoBackupSettings(app) }.getOrNull()
+            if (settings != null) {
+                val next = if (settings.sendTargets().isEmpty()) {
+                    settings.copy(entries = entries, backupPassword = password)
+                } else {
+                    settings.copy(backupPassword = password)
+                }
+                saveAutoBackupSettings(app, next)
+            }
+            _pendingBackupSecrets.value = null
+            _toast.emit(ToastMsg(R.string.backup_bots_restored))
+            onResult(true)
+        }
+    }
+
+    /**
      * v1.0.7: 'Backup now' — send every server's backup file to Telegram
      * immediately, using the same per-server export + send core as the
      * daily worker. v1.0.12: one combined all-servers file is sent last,
@@ -1465,7 +1708,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     val fullServers = repo.buildFullBackup().first
                     val runTimestamp = System.currentTimeMillis()
-                    val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp)
+                    val outcomes = sendAllServerBackups(
+                        fullServers, settings, runTimestamp,
+                        backupSecrets = encryptedBackupSecretsFor(settings),
+                    )
                     outcomes.count {
                         it.serverName != COMBINED_BACKUP_SERVER_NAME && it.sentToChats > 0
                     }
@@ -1530,6 +1776,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissUpdateBanner() {
         _updateBannerDismissed.value = true
     }
+
+    /**
+     * v1.0.18 (item 4): the installed app's signing-certificate
+     * SHA-256, read once from PackageManager and cached — the update
+     * dialog compares it against the release certificate. Null when
+     * unreadable (never warns on unknown).
+     */
+    val installedCertSha256: String? by lazy {
+        ApkSignature.installedCertSha256(getApplication())
+    }
+
+    /**
+     * v1.0.18 (item 4): TRUE when the installed app was signed with a
+     * different certificate than the releases — the update cannot
+     * install over it, so the dialog must warn BEFORE downloading.
+     */
+    fun updateNeedsMigrationWarning(): Boolean =
+        AppUpdate.needsMigrationWarning(installedCertSha256)
 
     /**
      * v1.0.8, throttle REMOVED v1.0.13: check GitHub for a newer release

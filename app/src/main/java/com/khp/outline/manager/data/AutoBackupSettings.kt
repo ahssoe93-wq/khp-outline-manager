@@ -56,6 +56,13 @@ data class AutoBackupSettings(
     /** v1.0.16 (Phase 2, item 2): daily backup hour, local time, 0-23, minutes fixed at :00. */
     val backupHour: Int = DEFAULT_BACKUP_HOUR,
     /**
+     * v1.0.18 (item 2): the backup MINUTE (0-59, local time) — the
+     * phone-style AM/PM picker lets the user pick down to the minute,
+     * so Time 1 is no longer fixed at :00. Older saves have no minute
+     * key: they load as 0, so an existing 09:00 schedule stays 09:00.
+     */
+    val backupMinute: Int = 0,
+    /**
      * v1.0.17 (item 2): the SECOND daily backup hour, local time,
      * 0-23, minutes fixed at :00. NULL = unset — the user explicitly
      * rejected a fixed second default (no 21:00), so a fresh install
@@ -63,6 +70,31 @@ data class AutoBackupSettings(
      * in Settings. Stored as -1 when unset (see [KEY_BACKUP_HOUR_2]).
      */
     val backupHour2: Int? = null,
+    /**
+     * v1.0.18 (item 2): Time 2's minute (0-59). NULL = unset, like
+     * [backupHour2]; a set Time 2 with no minute key loads as 0.
+     */
+    val backupMinute2: Int? = null,
+    /**
+     * v1.0.18 (item 3): the BACKUP password — locks the bot tokens +
+     * chat IDs inside backup files (see [BackupSecrets]). Blank = no
+     * secrets in the file (today's behaviour). The password itself is
+     * never written into any backup file; it lives here in the
+     * encrypted prefs next to the tokens, and restore asks for it
+     * when it is not stored (e.g. after reinstall).
+     */
+    val backupPassword: String = "",
+    /**
+     * v1.0.18 (item 6): send a backup after every key change
+     * (create / delete / renew / move), batched 2 minutes. Default
+     * ON. Only applies while [enabled] is on and a bot is configured.
+     */
+    val backupOnKeyChange: Boolean = true,
+    /**
+     * v1.0.18 (item 8): send today's sales as a Telegram text message
+     * at 00:00. Default OFF. Nothing is sent on a zero-sale day.
+     */
+    val dailySalesReport: Boolean = false,
 ) {
     companion object {
         /** Encrypted prefs file name. */
@@ -74,8 +106,23 @@ data class AutoBackupSettings(
         /** v1.0.16: daily backup hour (0-23). Absent in older saves = default. */
         const val KEY_BACKUP_HOUR = "auto_backup_hour"
 
+        /** v1.0.18 (item 2): daily backup minute (0-59). Absent in older saves = 0. */
+        const val KEY_BACKUP_MINUTE = "auto_backup_minute"
+
         /** v1.0.17: second daily backup hour (0-23); -1 / absent = unset. */
         const val KEY_BACKUP_HOUR_2 = "auto_backup_hour_2"
+
+        /** v1.0.18 (item 2): second daily backup minute (0-59); -1 / absent = unset. */
+        const val KEY_BACKUP_MINUTE_2 = "auto_backup_minute_2"
+
+        /** v1.0.18 (item 3): backup password — locks bot entries in the file. Absent = blank. */
+        const val KEY_BACKUP_PASSWORD = "auto_backup_password"
+
+        /** v1.0.18 (item 6): backup on key change. Absent = ON (the default). */
+        const val KEY_BACKUP_ON_KEY_CHANGE = "auto_backup_on_key_change"
+
+        /** v1.0.18 (item 8): daily sales report at 00:00. Absent = OFF (the default). */
+        const val KEY_DAILY_SALES_REPORT = "daily_sales_report"
 
         /** v1.0.16: the default backup hour — 09:00 local time. */
         const val DEFAULT_BACKUP_HOUR = 9
@@ -263,11 +310,27 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         AutoBackupSettings.KEY_BACKUP_HOUR,
         AutoBackupSettings.DEFAULT_BACKUP_HOUR,
     ).coerceIn(0, 23)
+    // v1.0.18 (item 2): the backup minute — absent in older saves
+    // loads as 0, so an existing 09:00 schedule stays 09:00.
+    val backupMinute = prefs.getInt(
+        AutoBackupSettings.KEY_BACKUP_MINUTE,
+        0,
+    ).coerceIn(0, 59)
     // v1.0.17: the second backup hour — -1 / absent = unset (never a
     // fixed default); out-of-range values are treated as unset, never
     // trusted.
     val backupHour2 = prefs.getInt(AutoBackupSettings.KEY_BACKUP_HOUR_2, -1)
         .takeIf { it in 0..23 }
+    // v1.0.18 (item 2): Time 2's minute — -1 / absent = unset; a set
+    // Time 2 with no minute key loads as 0.
+    val backupMinute2 = prefs.getInt(AutoBackupSettings.KEY_BACKUP_MINUTE_2, -1)
+        .takeIf { it in 0..59 }
+    // v1.0.18 (item 3): the backup password — blank when never set.
+    val backupPassword = prefs.getString(AutoBackupSettings.KEY_BACKUP_PASSWORD, "").orEmpty()
+    // v1.0.18 (item 6): backup on key change — absent = ON.
+    val backupOnKeyChange = prefs.getBoolean(AutoBackupSettings.KEY_BACKUP_ON_KEY_CHANGE, true)
+    // v1.0.18 (item 8): daily sales report at 00:00 — absent = OFF.
+    val dailySalesReport = prefs.getBoolean(AutoBackupSettings.KEY_DAILY_SALES_REPORT, false)
     // v1.0.11 entries key wins when present.
     val entriesJson = prefs.getString(AutoBackupSettings.KEY_ENTRIES, null)
     if (entriesJson != null) {
@@ -276,7 +339,12 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
             enabled = enabled,
             entries = entries.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
             backupHour = backupHour,
+            backupMinute = backupMinute,
             backupHour2 = backupHour2,
+            backupMinute2 = backupMinute2,
+            backupPassword = backupPassword,
+            backupOnKeyChange = backupOnKeyChange,
+            dailySalesReport = dailySalesReport,
         )
     }
     // No entries yet: migrate the old single-token keys if they exist.
@@ -289,7 +357,12 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
             enabled = enabled,
             entries = AutoBackupSettings.DEFAULT_ENTRIES,
             backupHour = backupHour,
+            backupMinute = backupMinute,
             backupHour2 = backupHour2,
+            backupMinute2 = backupMinute2,
+            backupPassword = backupPassword,
+            backupOnKeyChange = backupOnKeyChange,
+            dailySalesReport = dailySalesReport,
         )
     }
     val migrated = migrateLegacyToEntries(
@@ -301,7 +374,12 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         enabled = enabled,
         entries = migrated.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
         backupHour = backupHour,
+        backupMinute = backupMinute,
         backupHour2 = backupHour2,
+        backupMinute2 = backupMinute2,
+        backupPassword = backupPassword,
+        backupOnKeyChange = backupOnKeyChange,
+        dailySalesReport = dailySalesReport,
     )
 }
 
@@ -310,7 +388,12 @@ fun saveAutoBackupSettings(context: Context, settings: AutoBackupSettings) {
     autoBackupPrefs(context).edit()
         .putBoolean(AutoBackupSettings.KEY_ENABLED, settings.enabled)
         .putInt(AutoBackupSettings.KEY_BACKUP_HOUR, settings.backupHour.coerceIn(0, 23))
+        .putInt(AutoBackupSettings.KEY_BACKUP_MINUTE, settings.backupMinute.coerceIn(0, 59))
         .putInt(AutoBackupSettings.KEY_BACKUP_HOUR_2, settings.backupHour2 ?: -1)
+        .putInt(AutoBackupSettings.KEY_BACKUP_MINUTE_2, settings.backupMinute2 ?: -1)
+        .putString(AutoBackupSettings.KEY_BACKUP_PASSWORD, settings.backupPassword)
+        .putBoolean(AutoBackupSettings.KEY_BACKUP_ON_KEY_CHANGE, settings.backupOnKeyChange)
+        .putBoolean(AutoBackupSettings.KEY_DAILY_SALES_REPORT, settings.dailySalesReport)
         .putString(
             AutoBackupSettings.KEY_ENTRIES,
             encodeBackupEntries(settings.entries.map { it.trimmed() }),

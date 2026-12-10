@@ -104,7 +104,15 @@ object BackupCodec {
 
     sealed interface BackupFile {
         data class V1(val servers: List<BackupServer>) : BackupFile
-        data class V2(val servers: List<FullBackupServer>) : BackupFile
+        data class V2(
+            val servers: List<FullBackupServer>,
+            /**
+             * v1.0.18 (item 3): the password-locked bot entries, or
+             * null when the file carries no secrets (no password was
+             * set at export). The password itself is never in the file.
+             */
+            val backupSecrets: BackupSecrets.Encrypted? = null,
+        ) : BackupFile
     }
 
     // ---------- v2 export ----------
@@ -116,7 +124,10 @@ object BackupCodec {
      * Thin wrapper; the restore loop already iterates file.servers, so a
      * one-server file imports cleanly.
      */
-    fun exportSingleServer(server: FullBackupServer): String = exportFull(listOf(server))
+    fun exportSingleServer(
+        server: FullBackupServer,
+        backupSecrets: BackupSecrets.Encrypted? = null,
+    ): String = exportFull(listOf(server), backupSecrets)
 
     /** v1.0.7: `2026-12-09_21-00` — shared by backup filenames and TG captions. */
     fun backupTimestamp(timestampMs: Long): String =
@@ -129,15 +140,33 @@ object BackupCodec {
      * sanitised for filenames (anything outside A–Z a–z 0–9 . _ - becomes
      * one `_`); a blank name falls back to `server`.
      */
-    fun backupFileName(serverName: String, timestampMs: Long): String {
-        val safe = serverName.trim().ifEmpty { "server" }
+    fun backupFileName(serverName: String, timestampMs: Long): String =
+        "outline_${sanitiseServerName(serverName)}_${backupTimestamp(timestampMs)}.json"
+
+    /**
+     * v1.0.18 (item 6): the on-key-change backup filename, e.g.
+     * `outline_SG-FREE_CHANGE_2026-12-11_01-15.json` — the `_CHANGE`
+     * marker keeps these files from ever mixing with the normal daily
+     * backups. Same sanitising as [backupFileName].
+     */
+    fun backupChangeFileName(serverName: String, timestampMs: Long): String =
+        "outline_${sanitiseServerName(serverName)}_CHANGE_${backupTimestamp(timestampMs)}.json"
+
+    private fun sanitiseServerName(serverName: String): String =
+        serverName.trim().ifEmpty { "server" }
             .replace(Regex("[^A-Za-z0-9._-]+"), "_")
             .trim('_', '.')
             .ifEmpty { "server" }
-        return "outline_${safe}_${backupTimestamp(timestampMs)}.json"
-    }
 
-    fun exportFull(servers: List<FullBackupServer>): String {
+    fun exportFull(
+        servers: List<FullBackupServer>,
+        /**
+         * v1.0.18 (item 3): the password-locked bot entries, or null
+         * for a file without secrets (today's behaviour — nothing in
+         * the file changes when this is null).
+         */
+        backupSecrets: BackupSecrets.Encrypted? = null,
+    ): String {
         val arr = JSONArray()
         for (s in servers) {
             val keysArr = JSONArray()
@@ -193,6 +222,11 @@ object BackupCodec {
         return JSONObject().apply {
             put("version", 2)
             put("servers", arr)
+            // v1.0.18 (item 3): only when secrets were locked in —
+            // a null here exports exactly like before.
+            if (backupSecrets != null) {
+                put("backupSecrets", JSONObject(backupSecrets.toJson()))
+            }
         }.toString(2)
     }
 
@@ -319,7 +353,13 @@ object BackupCodec {
                     sales = sales,
                 )
             }
-            BackupFile.V2(servers)
+            // v1.0.18 (item 3): the password-locked bot entries,
+            // on the ROOT object (not per server). Absent / malformed
+            // in older files -> null (no secrets).
+            val backupSecrets = root.optJSONObject("backupSecrets")?.let {
+                BackupSecrets.Encrypted.fromJson(it.toString())
+            }
+            BackupFile.V2(servers, backupSecrets)
         } catch (e: Exception) {
             null
         }

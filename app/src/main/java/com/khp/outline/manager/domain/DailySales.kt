@@ -473,6 +473,58 @@ fun creditSaleRows(
         )
     }
 
+// ------------------------------------------------- v1.0.18 daily report ---
+
+/**
+ * v1.0.18 (item 8): the daily sales report text, sent at 00:00 for the
+ * just-closed day. Null on a zero-sale day — nothing is sent then.
+ * [serverNames] maps serverId -> display name (for the short code);
+ * [unpaidCreditCount]/[unpaidCreditKs] are the CURRENT unpaid credits
+ * across all servers (not just the day's).
+ *
+ *   Dec 11 sales
+ *   5 keys • 32,000 Ks
+ *   SG: 2 keys • JP: 2 keys • TH: 1 key
+ *   Credit unpaid: 1 key • 10,000 Ks
+ *
+ * The credit line is omitted when nothing is unpaid; the per-server
+ * line lists servers by sales count, most first.
+ */
+fun dailySalesReportText(
+    dayStartMs: Long,
+    sales: List<SaleRecord>,
+    serverNames: Map<String, String>,
+    unpaidCreditCount: Int,
+    unpaidCreditKs: Long,
+): String? {
+    val totals = summarizeSales(sales)
+    if (totals.keys == 0) return null
+    val lines = mutableListOf<String>()
+    lines += "${formatShortDay(dayStartMs)} sales"
+    lines += "${totals.keysText()} • ${UsageFormat.formatKs(totals.totalKs)} Ks"
+    val perServer = sales.filter { !it.dontCount }
+        .groupBy { it.serverId }
+        .map { (serverId, rows) ->
+            val code = MoveKey.shortServerCode(serverNames[serverId].orEmpty())
+                .ifEmpty { "?" }
+            code to rows.size
+        }
+        // Most sales first; ties keep first-sale order (the sort is
+        // stable and groupBy preserves encounter order) — the sample
+        // reads "SG: 2 keys • JP: 2 keys • TH: 1 key".
+        .sortedWith(compareByDescending<Pair<String, Int>> { it.second })
+    if (perServer.isNotEmpty()) {
+        lines += perServer.joinToString(" • ") { (code, n) ->
+            "$code: ${if (n == 1) "1 key" else "$n keys"}"
+        }
+    }
+    if (unpaidCreditCount > 0) {
+        val keysText = if (unpaidCreditCount == 1) "1 key" else "$unpaidCreditCount keys"
+        lines += "Credit unpaid: $keysText • ${UsageFormat.formatKs(unpaidCreditKs)} Ks"
+    }
+    return lines.joinToString("\n")
+}
+
 /** v1.0.9: Credit dialog header totals — same shape as Sales totals. */
 fun summarizeCredit(keys: List<UnpaidCreditKey>, presets: List<KeyPreset>): SalesTotals {
     var months = 0

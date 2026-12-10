@@ -5,6 +5,7 @@ import com.khp.outline.manager.api.OutlineApi
 import com.khp.outline.manager.api.TrustMode
 import com.khp.outline.manager.data.AppDatabase
 import com.khp.outline.manager.data.BackupCodec
+import com.khp.outline.manager.data.BackupSecrets
 import com.khp.outline.manager.data.KeyEntity
 import com.khp.outline.manager.data.SaleRecord
 import com.khp.outline.manager.data.SecureStore
@@ -50,6 +51,13 @@ data class KeyRow(
     val priceKs: Long? = null,
     /** v1.0.3: when a credit key was paid (null = unpaid). */
     val paidAtEpochMs: Long? = null,
+    /**
+     * v1.0.18 (item 9): the key's creation time (null = unknown —
+     * pre-v1.0.7 / restored without it). Drives the "Never used" pill:
+     * created 7+ days ago with 0 usage. Carried from [KeyEntity],
+     * which already stores it.
+     */
+    val createdAtEpochMs: Long? = null,
     /** v1.0.8: source server display name when this key was moved here (null = never moved). */
     val movedFromServer: String? = null,
     /** v1.0.13: switched off (server limit 0, remembered limit kept locally). */
@@ -136,6 +144,7 @@ class OutlineRepository(
         isCredit = key.isCredit,
         priceKs = key.priceKs,
         paidAtEpochMs = key.paidAtEpochMs,
+        createdAtEpochMs = key.createdAtEpochMs,
         movedFromServer = key.movedFromServer,
         isDisabled = key.isDisabled,
         // v1.0.11: green dot = usage grew since the last refresh.
@@ -714,6 +723,8 @@ class OutlineRepository(
         NameExists,
         CreateError,
         PasswordMismatch,
+        /** v1.0.18 (item 7): created on the target, source delete failed — key is on BOTH servers. */
+        DeleteFailed,
     }
 
     sealed class MoveResult {
@@ -764,26 +775,50 @@ class OutlineRepository(
         val source = db.keyDao().getForServer(sourceServerId)
             .firstOrNull { it.keyId == keyId }
             ?: return@withContext MoveResult.CreateFailed(MoveFailure.KeyNotFound)
+        moveOneKeyNoRefresh(
+            source, sourceServerId, targetServerId,
+            targetEntity, targetApiUrl, sourceDisplayName,
+        )
+    }
+
+    /**
+     * v1.0.18 (item 7): the per-key move, WITHOUT any server refresh —
+     * shared by [moveKey] (which refreshes around it) and [moveAllKeys]
+     * (which refreshes once per server for the whole run, so a 23-key
+     * move does not hammer the servers with 46 refreshes). The target
+     * row is built straight from the create response — the same values
+     * the old refresh-and-read-back path produced for a fresh key
+     * (0 usage, the remaining limit); the caller refreshes at the end
+     * to reconcile.
+     */
+    private suspend fun moveOneKeyNoRefresh(
+        source: KeyEntity,
+        sourceServerId: String,
+        targetServerId: String,
+        targetEntity: ServerEntity,
+        targetApiUrl: String,
+        sourceDisplayName: String,
+    ): MoveResult {
         val password = SsLink.parse(source.accessUrl)?.password?.takeIf { it.isNotBlank() }
-            ?: return@withContext MoveResult.CreateFailed(MoveFailure.PasswordUnparsable)
+            ?: return MoveResult.CreateFailed(MoveFailure.PasswordUnparsable)
         // Guard: the target must not already have a key with this name —
         // failing here leaves the source key untouched. (Same-server moves
         // are caught by this too: the source key itself is the clash.)
         if (db.keyDao().getForServer(targetServerId).any { it.name == source.name }) {
-            return@withContext MoveResult.CreateFailed(MoveFailure.NameExists)
+            return MoveResult.CreateFailed(MoveFailure.NameExists)
         }
         val targetMode = trustModeFor(targetEntity)
         val created = try {
             api.createKey(targetApiUrl, targetMode, source.name, password)
         } catch (e: Exception) {
-            return@withContext MoveResult.CreateFailed(MoveFailure.CreateError)
+            return MoveResult.CreateFailed(MoveFailure.CreateError)
         }
         // Verify the server honoured the password (same pattern as
         // restoreFullBackup): a wrong-password key would break the link.
         val returnedPassword = SsLink.parse(created.accessUrl)?.password ?: created.password
         if (returnedPassword != password) {
             runCatching { api.deleteKey(targetApiUrl, targetMode, created.id) }
-            return@withContext MoveResult.CreateFailed(MoveFailure.PasswordMismatch)
+            return MoveResult.CreateFailed(MoveFailure.PasswordMismatch)
         }
         // Remaining GB only; no limit on the source means no limit here.
         // A failed limit step does NOT fail the move (same as createKey).
@@ -802,22 +837,15 @@ class OutlineRepository(
         if (remaining != null) {
             runCatching { api.setDataLimit(targetApiUrl, targetMode, created.id, remaining) }
         }
-        runCatching { refreshServer(targetServerId) }
         val now = System.currentTimeMillis()
-        val fresh = db.keyDao().getForServer(targetServerId)
-            .firstOrNull { it.keyId == created.id }
-            ?: KeyEntity(
+        db.keyDao().upsert(
+            KeyEntity(
                 serverId = targetServerId,
                 keyId = created.id,
                 name = created.name,
                 accessUrl = created.accessUrl,
                 trafficBytes = null,
                 dataLimitBytes = remaining ?: created.dataLimitBytes,
-                expiresAtEpochMs = null,
-                updatedAt = now,
-            )
-        db.keyDao().upsert(
-            fresh.copy(
                 expiresAtEpochMs = source.expiresAtEpochMs,
                 isCredit = source.isCredit,
                 priceKs = source.priceKs,
@@ -833,15 +861,92 @@ class OutlineRepository(
                 // with the remaining plan limit remembered for enable.
                 isDisabled = source.isDisabled,
                 previousLimitBytes = targetPreviousLimit,
+                updatedAt = now,
             ),
         )
         // Only now, with the target key in place, delete the source.
         // v1.0.14: undoSale = false — a move is never a sale change, so
         // the moved key's sale row stays (on its original server).
-        if (!deleteKey(sourceServerId, keyId, undoSale = false)) {
-            return@withContext MoveResult.DeleteFailed(created.id)
+        if (!deleteKey(sourceServerId, source.keyId, undoSale = false)) {
+            return MoveResult.DeleteFailed(created.id)
         }
-        MoveResult.Success(created.id)
+        return MoveResult.Success(created.id)
+    }
+
+    /** Outcome of a bulk move: how many moved, and where it stopped. */
+    data class MoveAllOutcome(
+        val moved: Int,
+        val total: Int,
+        /** Null = every key moved; else the name of the key it stopped on. */
+        val failedKeyName: String?,
+        val failure: MoveFailure?,
+    ) {
+        val allMoved: Boolean get() = failedKeyName == null && moved == total
+    }
+
+    /**
+     * v1.0.18 (item 7): move ALL keys from one server to another, one
+     * by one, in list order. [onProgress] fires after each successful
+     * move (and once at the start with 0/total) so the UI can show
+     * "12/23 moved".
+     *
+     * A failure STOPS the run and names the failed key — the keys
+     * already moved stay moved (no rollback). The sales ledger is
+     * untouched: every move passes undoSale = false, so sales stay on
+     * the original server and no new sale is ever created. ONE refresh
+     * of each server at the end reconciles the cache (only when at
+     * least one key moved).
+     */
+    suspend fun moveAllKeys(
+        sourceServerId: String,
+        targetServerId: String,
+        onProgress: (moved: Int, total: Int) -> Unit = { _, _ -> },
+    ): MoveAllOutcome = withContext(Dispatchers.IO) {
+        val sourceEntity = db.serverDao().getById(sourceServerId)
+            ?: return@withContext MoveAllOutcome(0, 0, null, MoveFailure.KeyNotFound)
+        val targetEntity = db.serverDao().getById(targetServerId)
+            ?: return@withContext MoveAllOutcome(0, 0, null, MoveFailure.KeyNotFound)
+        val targetApiUrl = secureStore.getApiUrl(targetServerId)
+            ?: return@withContext MoveAllOutcome(0, 0, null, MoveFailure.KeyNotFound)
+        val sourceDisplayName = sourceEntity.displayName.ifBlank { sourceEntity.serverName }
+        // Fresh usage (remaining GB) + fresh target names (clash guard);
+        // a failed refresh falls back to the cache, as in moveKey.
+        runCatching { refreshServer(sourceServerId) }
+        runCatching { refreshServer(targetServerId) }
+        val sourceKeys = db.keyDao().getForServer(sourceServerId)
+        val total = sourceKeys.size
+        if (total == 0) return@withContext MoveAllOutcome(0, 0, null, null)
+        onProgress(0, total)
+        var moved = 0
+        var stopped: MoveAllOutcome? = null
+        for (source in sourceKeys) {
+            when (val result = moveOneKeyNoRefresh(
+                source, sourceServerId, targetServerId,
+                targetEntity, targetApiUrl, sourceDisplayName,
+            )) {
+                is MoveResult.Success -> {
+                    moved++
+                    onProgress(moved, total)
+                }
+                is MoveResult.CreateFailed -> {
+                    stopped = MoveAllOutcome(moved, total, source.name, result.reason)
+                    break
+                }
+                is MoveResult.DeleteFailed -> {
+                    // Created on the target but the source delete
+                    // failed — the key is on BOTH servers; stop here.
+                    stopped = MoveAllOutcome(moved, total, source.name, MoveFailure.DeleteFailed)
+                    break
+                }
+            }
+        }
+        // ONE refresh of each server at the end — reconciles usage and
+        // limits after all moves (the per-key path refreshes nothing).
+        if (moved > 0) {
+            runCatching { refreshServer(sourceServerId) }
+            runCatching { refreshServer(targetServerId) }
+        }
+        stopped ?: MoveAllOutcome(moved, total, null, null)
     }
 
     suspend fun renameKey(serverId: String, keyId: String, name: String): Boolean =
@@ -1101,11 +1206,14 @@ class OutlineRepository(
      * Keys whose password cannot be parsed are skipped, like the full
      * export.
      */
-    suspend fun exportSingleServerBackup(serverId: String): String? =
+    suspend fun exportSingleServerBackup(
+        serverId: String,
+        backupSecrets: BackupSecrets.Encrypted? = null,
+    ): String? =
         withContext(Dispatchers.IO) {
             val server = db.serverDao().getById(serverId) ?: return@withContext null
             val (built, _) = buildServerBackup(server)
-            built?.let { BackupCodec.exportSingleServer(it) }
+            built?.let { BackupCodec.exportSingleServer(it, backupSecrets) }
         }
 
     /**

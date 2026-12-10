@@ -3,17 +3,23 @@ package com.khp.outline.manager.data
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.khp.outline.manager.MainActivity
 import com.khp.outline.manager.R
 import com.khp.outline.manager.domain.AlertKind
+import com.khp.outline.manager.domain.ExpiryInput
 import com.khp.outline.manager.domain.PendingAlert
 import com.khp.outline.manager.domain.alertDedupKey
+import com.khp.outline.manager.domain.lastValidDayMs
+import com.khp.outline.manager.worker.RenewKeyReceiver
 
 /**
  * v1.0.16 (Phase 3): system notifications for key + server alerts
@@ -57,6 +63,19 @@ fun canPostNotifications(context: Context): Boolean {
     ) == PackageManager.PERMISSION_GRANTED
 }
 
+/**
+ * v1.0.18 (item 5): TRUE when an alert notification would actually
+ * reach the user — the runtime permission (Android 13+) AND the
+ * system notifications toggle must both be on. The Settings one-time
+ * reminder reads this.
+ */
+fun areAlertNotificationsEnabled(context: Context): Boolean =
+    canPostNotifications(context) &&
+        NotificationManagerCompat.from(context).areNotificationsEnabled()
+
+/** v1.0.18 (item 5): "khp_prefs" flag — the notifications-off reminder has been shown once. */
+const val PREFS_NOTIF_OFF_REMINDER_SHOWN = "notif_off_reminder_shown"
+
 /** Stable notification id per key + condition, so re-posts replace. */
 fun alertNotificationId(alert: PendingAlert): Int =
     alertDedupKey(alert.serverId, alert.keyId, alert.kind).hashCode()
@@ -81,6 +100,41 @@ private fun postNotification(context: Context, id: Int, title: String, body: Str
     }
 }
 
+/**
+ * v1.0.18 (item 10): the "Open app" tap target for a key alert —
+ * tapping the notification body (or the Open app button) opens the
+ * app. The request code is per key so two keys never share one
+ * PendingIntent.
+ */
+private fun openAppPendingIntent(context: Context, serverId: String, keyId: String): PendingIntent {
+    val intent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    return PendingIntent.getActivity(
+        context, "open/$serverId/$keyId".hashCode(),
+        intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+}
+
+/**
+ * v1.0.18 (item 10): the "Renew 1M" action — fires
+ * [RenewKeyReceiver], which enqueues the renewal work. The kind
+ * travels in the extras so the confirmation can REPLACE this exact
+ * notification (same id).
+ */
+private fun renewPendingIntent(context: Context, alert: PendingAlert): PendingIntent {
+    val intent = Intent(context, RenewKeyReceiver::class.java).apply {
+        action = RenewKeyReceiver.ACTION_RENEW_KEY
+        putExtra(RenewKeyReceiver.EXTRA_SERVER_ID, alert.serverId)
+        putExtra(RenewKeyReceiver.EXTRA_KEY_ID, alert.keyId)
+        putExtra(RenewKeyReceiver.EXTRA_KIND, alert.kind.name)
+    }
+    return PendingIntent.getBroadcast(
+        context, "renew/${alert.serverId}/${alert.keyId}/${alert.kind.name}".hashCode(),
+        intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+}
+
 /** Post one key alert (title/body per condition, from strings). */
 fun postKeyAlertNotification(context: Context, alert: PendingAlert) {
     val (title, body) = when (alert.kind) {
@@ -97,7 +151,60 @@ fun postKeyAlertNotification(context: Context, alert: PendingAlert) {
         AlertKind.ExpiringToday -> context.getString(R.string.notif_expiring_today_title) to
             context.getString(R.string.notif_expiring_today_body, alert.keyName)
     }
-    postNotification(context, alertNotificationId(alert), title, body)
+    if (!canPostNotifications(context)) return
+    val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setAutoCancel(true)
+        .setContentIntent(openAppPendingIntent(context, alert.serverId, alert.keyId))
+    // v1.0.18 (item 10): expiring-soon notifications carry "Renew 1M"
+    // + "Open app" actions (sample v1019-ideas-6-7-sample.png panel 6).
+    // Other alert kinds keep the body tap only.
+    if (alert.kind == AlertKind.Expiring3Days || alert.kind == AlertKind.ExpiringToday) {
+        builder.addAction(0, context.getString(R.string.notif_renew_action), renewPendingIntent(context, alert))
+        builder.addAction(0, context.getString(R.string.notif_open_app), openAppPendingIntent(context, alert.serverId, alert.keyId))
+    }
+    try {
+        NotificationManagerCompat.from(context).notify(alertNotificationId(alert), builder.build())
+    } catch (e: SecurityException) {
+        // Permission revoked between the check and the post — the
+        // alert simply does not show; never crash on it.
+    }
+}
+
+/**
+ * v1.0.18 (item 10): the renewal confirmation, posted by
+ * [com.khp.outline.manager.worker.RenewKeyWorker]. It REPLACES the
+ * expiring alert it came from (same notification id), so no stale
+ * "expiring" notice is left behind. [newExpiryMs] is the renewed
+ * expiry (null = the renewal failed — the confirmation says so and
+ * nothing was recorded).
+ */
+fun postRenewalConfirmation(context: Context, alert: PendingAlert, newExpiryMs: Long?, success: Boolean) {
+    val (title, body) = if (success) {
+        context.getString(R.string.notif_renewed_title) to context.getString(
+            R.string.notif_renewed_body,
+            alert.keyName,
+            newExpiryMs?.let { ExpiryInput.formatDateDdMmYyyy(lastValidDayMs(it)) } ?: "",
+        )
+    } else {
+        context.getString(R.string.notif_renew_failed_title) to
+            context.getString(R.string.notif_renew_failed_body, alert.keyName)
+    }
+    if (!canPostNotifications(context)) return
+    val notification = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setAutoCancel(true)
+        .setContentIntent(openAppPendingIntent(context, alert.serverId, alert.keyId))
+        .build()
+    try {
+        NotificationManagerCompat.from(context).notify(alertNotificationId(alert), notification)
+    } catch (e: SecurityException) {
+        // Permission revoked between the check and the post — never crash.
+    }
 }
 
 /** Post a server-down or back-online notice. */

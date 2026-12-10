@@ -306,8 +306,8 @@
     <string name="export_csv">Export CSV</string>
     <string name="export_csv_failed">Could not export the sales CSV</string>
     <string name="backup_time">Backup time</string>
-    <string name="backup_time_hint">Sent every day at this hour, on the hour (:00).</string>
-    <string name="backup_time_minutes_note">Minutes are fixed at :00 — pick the hour only.</string>
+    <string name="backup_time_hint">Sent every day at this time.</string>
+    <string name="backup_time_minutes_note">Any minute — pick the hour and minute.</string>
     <string name="fingerprint_unlock">Use fingerprint</string>
     <string name="fingerprint_hint">Unlock with your fingerprint instead of typing the PIN. Your PIN still works.</string>
     <string name="fingerprint_not_enrolled">No fingerprint enrolled on this device</string>
@@ -364,4 +364,51 @@
     <string name="notif_expiring_3days_body">%1$s သည် ၃ ရက်အတွင်း သက်တမ်းကုန်မည်</string>
     <string name="notif_expiring_today_title">Key ဒီနေ့ သက်တမ်းကုန်မည်</string>
     <string name="notif_expiring_today_body">%1$s ဒီနေ့ သက်တမ်းကုန်မည်</string>
+    <!-- v1.0.18 (item 3): password-locked bot tokens in the backup file -->
+    <string name="backup_password">အရန်သိမ်းစကားဝှက်</string>
+    <string name="backup_password_hint">Backup ဖိုင်ထဲက bot token နဲ့ chat ID တွေကို သော့ခတ်ထားပါတယ်။ Restore လုပ်တဲ့အခါ ဒီစကားဝှက်ကို တောင်းပါမယ်။</string>
+    <string name="backup_password_title">အရန်သိမ်းစကားဝှက်</string>
+    <string name="backup_password_restore_hint">ဒီ Backup ဖိုင်ထဲမှာ စကားဝှက်နဲ့ သော့ခတ်ထားတဲ့ bot အချက်အလက်တွေ ပါပါတယ်။ ပြန်ရဖို့ အရန်သိမ်းစကားဝှက်ကို ရိုက်ထည့်ပါ။</string>
+    <string name="backup_password_wrong">စကားဝှက် မှားနေပါတယ် — ထပ်ကြိုးစားပါ။</string>
+    <string name="backup_password_unlock">သော့ဖွင့်ရန်</string>
+    <string name="backup_bots_restored">Backup ထဲက bot အချက်အလက်တွေ ပြန်ရပါပြီ</string>
+    <!-- v1.0.18 (item 4): update-migration warning -->
+    <string name="update_migration_warning">ဒီ Update က အခု app အပေါ်မှာ တိုက်ရိုက် တင်လို့ မရပါဘူး — app လက်မှတ် ပြောင်းသွားလို့ပါ။ အရင် Backup လုပ်ပါ၊ app အဟောင်းကို ဖြုတ်ပါ၊ Update တင်ပါ၊ ပြီးရင် Backup ပြန်ထည့်ပါ။</string>
+    <!-- v1.0.18 (item 5): notifications-off reminder -->
+    <string name="alerts_notif_off">Notification ပိတ်ထားပါတယ် — ဆာဗာ down, leak နဲ့ သက်တမ်းကုန်ခါနီး သတိပေးချက်တွေ ရမှာ မဟုတ်ပါဘူး။ ဖုန်း Settings ထဲမှာ Notification ဖွင့်ပေးပါ။</string>
+    <!-- v1.0.18 (items 6 + 8): key-change backup + daily sales report toggles -->
+    <string name="backup_on_key_change">ကီးပြောင်းတိုင်း အရန်သိမ်းမည်</string>
+    <string name="backup_on_key_change_hint">ကီးပြောင်းပြီး 2 မိနစ်အကြာမှာ အရန်သိမ်းပို့မည်။</string>
+    <string name="daily_sales_report">နေ့စဉ်အရောင်းအစီရင်ခံစာ</string>
+    <string name="daily_sales_report_hint">ဒီနေ့ အရောင်းကို ည 12:00 မှာ Telegram ပို့မည်။</string>
+    <!-- v1.0.18 (item 9): Never used pill + server header count -->
+    <string name="never_used">Never used</string>
+    <plurals name="never_used_count">
+        <item quantity="one">မသုံးရသေးတဲ့ သော့ %d ခု</item>
+        <item quantity="other">မသုံးရသေးတဲ့ သော့ %d ခု</item>
+    </plurals>
+    <!-- v1.0.18 (item 7): bulk move all keys -->
+    <string name="move_all_keys">သော့အားလုံး ရွှေ့မည်</string>
+    <string name="move_all_same">နာမည်၊ စကားဝှက်၊ သက်တမ်းနှင့် GB အတိုင်းပဲ ရှိမည်။</string>
+    <string name="move_all_sales_stay">%1$s မှာ အရောင်းအတိုင်းပဲ ကျန်မည် — အရောင်းအသစ် မဖြစ်ပါ။</string>
+    <string name="move_all_pick_destination">ရွှေ့မယ့် ဆာဗာ ရွေးပါ</string>
+    <string name="move_all_stopped_at">%1$s မှာ ရပ်သွားပါတယ်</string>
+    <string name="move_all_moved">%1$d/%2$d ရွှေ့ပြီး</string>
+    <plurals name="move_all_count">
+        <item quantity="one">သော့ %d ခု ရွှေ့မည်။</item>
+        <item quantity="other">သော့ %d ခု ရွှေ့မည်။</item>
+    </plurals>
+    <plurals name="move_all_done">
+        <item quantity="one">သော့ %d ခု ရွှေ့ပြီးပါပြီ</item>
+        <item quantity="other">သော့ %d ခု ရွှေ့ပြီးပါပြီ</item>
+    </plurals>
+    <!-- v1.0.18 (item 10): renew from notification -->
+    <string name="notif_renew_action">Renew 1M</string>
+    <string name="notif_open_app">Open app</string>
+    <string name="notif_renewed_title">သော့ သက်တမ်းတိုးပြီးပါပြီ</string>
+    <string name="notif_renewed_body">%1$s ကို 1 လ သက်တမ်းတိုးပြီးပါပြီ — %2$s မှာ ကုန်ဆုံးမည်။</string>
+    <string name="notif_renew_failed_title">သော့ သက်တမ်းမတိုးနိုင်ပါ</string>
+    <string name="notif_renew_failed_body">%1$s ကို သက်တမ်းမတိုးနိုင်ပါ — ဆာဗာကို ဆက်သွယ်၍ မရပါ။ အက်ပ်ထဲကနေ ထပ်ကြိုးစားပါ။</string>
+    <string name="move_all_done_one">သော့ 1 ခု ရွှေ့ပြီးပါပြီ</string>
+    <string name="move_all_done_many">သော့ %d ခု ရွှေ့ပြီးပါပြီ</string>
 </resources>

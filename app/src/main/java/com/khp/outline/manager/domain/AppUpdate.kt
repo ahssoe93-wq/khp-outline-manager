@@ -18,6 +18,32 @@ object AppUpdate {
     /** Release body line the coordinator writes, e.g. `versionCode: 9`. */
     val VERSION_CODE_REGEX = Regex("""versionCode\s*[:=]\s*(\d+)""")
 
+    /**
+     * v1.0.18 (item 4): the signing certificate every release APK is
+     * built with — the restored debug keystore (see the keystore rule:
+     * the workspace backup is restored before EVERY build, so the
+     * certificate stays stable across versions). A new release installs
+     * directly over the installed app ONLY when the installed
+     * certificate matches this one; anything else means backup →
+     * uninstall → install → restore. Lowercase hex, no colons.
+     */
+    const val EXPECTED_RELEASE_CERT_SHA256 =
+        "aaddf896b2f49d79094e3bcaa49bebb30b867dc97daef4520bc7800fbb2993b6"
+
+    /**
+     * v1.0.18 (item 4): TRUE when the installed app was signed with a
+     * DIFFERENT certificate than the releases — the update cannot
+     * install over it, so the user must be warned BEFORE downloading.
+     * A null installed cert (unreadable) never warns. Pure, unit-tested.
+     */
+    fun needsMigrationWarning(installedCertSha256: String?): Boolean =
+        installedCertSha256 != null &&
+            !installedCertSha256.equals(EXPECTED_RELEASE_CERT_SHA256, ignoreCase = true)
+
+    /** v1.0.18 (item 4): TRUE when two certificate SHA-256 hex strings are the same cert. */
+    fun sameCertificate(a: String?, b: String?): Boolean =
+        a != null && b != null && a.equals(b, ignoreCase = true)
+
     /** The newest release on GitHub, as the app needs it. */
     data class ReleaseInfo(
         val tag: String,

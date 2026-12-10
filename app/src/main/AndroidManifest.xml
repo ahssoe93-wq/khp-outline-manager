@@ -56,6 +56,12 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/khp_widget_info" />
         </receiver>
+
+        <!-- v1.0.18 (item 10): "Renew 1M" notification action — not
+             exported, explicit intents only. -->
+        <receiver
+            android:name=".worker.RenewKeyReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>
