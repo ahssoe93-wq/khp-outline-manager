@@ -24,6 +24,7 @@ import com.khp.outline.manager.data.postKeyAlertNotification
 import com.khp.outline.manager.domain.AlertKind
 import com.khp.outline.manager.domain.AppUpdate
 import com.khp.outline.manager.domain.BulkCreateResult
+import com.khp.outline.manager.domain.ExpiringKey
 import com.khp.outline.manager.domain.GB_PREDICTION_MAX_AGE_MS
 import com.khp.outline.manager.domain.PendingAlert
 import com.khp.outline.manager.domain.UsageAlertReason
@@ -31,7 +32,9 @@ import com.khp.outline.manager.domain.UsageFormat
 import com.khp.outline.manager.domain.UsageSamplePoint
 import com.khp.outline.manager.domain.UsageSnapshot
 import com.khp.outline.manager.domain.checkLeaks
+import com.khp.outline.manager.domain.classifyRefreshError
 import com.khp.outline.manager.domain.dayStartMs
+import com.khp.outline.manager.domain.expiringAlerts
 import com.khp.outline.manager.domain.filterAlertsDue
 import com.khp.outline.manager.domain.isGbOutWarning
 import com.khp.outline.manager.domain.planBulkCreate
@@ -53,6 +56,7 @@ import com.khp.outline.manager.repository.OutlineRepository
 import com.khp.outline.manager.repository.OutlineRepository.MoveResult
 import com.khp.outline.manager.widget.refreshKhpWidget
 import com.khp.outline.manager.worker.COMBINED_BACKUP_SERVER_NAME
+import com.khp.outline.manager.worker.PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS
 import com.khp.outline.manager.worker.cancelServerHealth
 import com.khp.outline.manager.worker.scheduleServerHealth
 import com.khp.outline.manager.worker.sendAllServerBackups
@@ -274,6 +278,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _lastBackupSentAt = MutableStateFlow<Long?>(null)
     val lastBackupSentAt: StateFlow<Long?> = _lastBackupSentAt.asStateFlow()
 
+    /**
+     * v1.0.17 (item 4): when the last daily auto-backup run FAILED
+     * (ms epoch; null = never failed). The Settings warning shows
+     * when this is newer than [_lastBackupSentAt]. Written by the
+     * worker and by [backupNow]; restored in [init].
+     */
+    private val _lastAutoBackupFailedAt = MutableStateFlow<Long?>(null)
+    val lastAutoBackupFailedAt: StateFlow<Long?> = _lastAutoBackupFailedAt.asStateFlow()
+
+    /**
+     * v1.0.17 (item 4): re-read both backup-health stamps from
+     * "khp_prefs" (the worker writes them while the app is open, so
+     * Settings refreshes them on entry instead of trusting launch
+     * time alone).
+     */
+    fun refreshBackupStatus() {
+        val prefs = getApplication<Application>()
+            .getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+        _lastBackupSentAt.value =
+            lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_BACKUP_SENT_AT_MS, 0L))
+        _lastAutoBackupFailedAt.value =
+            lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS, 0L))
+    }
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -493,9 +521,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 app.db.serverDao().getAll()
             }
             val rows = mutableListOf<UsageRow>()
+            // v1.0.17 (item 3): expiring-soon alerts ride the same
+            // refresh — the expiry is app-side, so no new network call.
+            val expiringKeys = mutableListOf<ExpiringKey>()
             for (server in servers) {
                 for (key in app.db.keyDao().getForServer(server.id)) {
                     rows += UsageRow(server.id, key.keyId, key.name, key.trafficBytes, key.dataLimitBytes)
+                    expiringKeys += ExpiringKey(server.id, key.keyId, key.name, key.expiresAtEpochMs)
                 }
             }
             val now = System.currentTimeMillis()
@@ -550,7 +582,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _gbOutDaysByKey.value = predictions
 
                 // Notifications, once per key per day per condition.
-                notifyKeyAlerts(app, rows, alerts, leakSnapshots, usageSnapshots, predictions, leakEnabled, now)
+                notifyKeyAlerts(app, rows, alerts, leakSnapshots, usageSnapshots, predictions, leakEnabled, now, expiringKeys)
             }
         }
     }
@@ -572,6 +604,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         predictions: Map<String, Int>,
         leakEnabled: Boolean,
         nowMs: Long,
+        expiringKeys: List<ExpiringKey> = emptyList(),
     ) {
         val pending = mutableListOf<PendingAlert>()
         val rowsByKey = rows.associateBy { "${it.serverId}/${it.keyId}" }
@@ -630,6 +663,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 AlertKind.GbOut, arg1 = days.toString(),
             )
         }
+        // v1.0.17 (item 3): expiring-soon — 3 days out, and again on
+        // the expiry day. No toggle: the notification permission is
+        // the only gate, and the once-per-key-per-day dedup below
+        // keeps each event to a single notification.
+        pending += expiringAlerts(expiringKeys, nowMs)
         if (pending.isEmpty()) return
         val todayStart = dayStartMs(nowMs)
         val due = filterAlertsDue(pending, alertLastSentStore.getAll(), todayStart)
@@ -650,6 +688,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val prefs = app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
         _lastBackupSentAt.value =
             lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_BACKUP_SENT_AT_MS, 0L))
+        // v1.0.17 (item 4): restore the last auto-backup failure too.
+        _lastAutoBackupFailedAt.value =
+            lastBackupSentAtFromStored(prefs.getLong(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS, 0L))
         // v1.0.16 (item 9): restore the Exp toggle — absent = ON.
         _showExpSuffix.value = prefs.getBoolean(PREFS_SHOW_EXP_SUFFIX, true)
         // v1.0.15 (item 8): restore the last-selected server — but only
@@ -746,10 +787,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             updateWidgetReachability(getApplication(), serverId, result.isSuccess)
             notifyWidgetChanged()
             if (result.isFailure) {
-                _toast.emit(ToastMsg(R.string.error_refresh))
+                // v1.0.17 (item 5): the exact reason, not a generic
+                // failure — no internet / unreachable / wrong secret.
+                _toast.emit(ToastMsg(refreshErrorRes(result.exceptionOrNull())))
             }
             checkUsageAlerts(serverId)
         }
+    }
+
+    /**
+     * v1.0.17 (item 5): the refresh toast for a failure — the exact
+     * cause mapped to its user-visible message ([classifyRefreshError]
+     * + the shared [errorRes] table).
+     */
+    private fun refreshErrorRes(error: Throwable?): Int {
+        val app = getApplication<Application>()
+        return errorRes(classifyRefreshError(isOnline(app), error))
     }
 
     fun refreshAll() {
@@ -760,17 +813,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // in the per-server map for the All-servers dots. Same
             // per-server refresh the repo does, same failure count.
             var failed = 0
+            var firstFailure: Throwable? = null
             val reached = mutableMapOf<String, Boolean>()
             for (server in servers.value) {
-                val ok = repo.refreshServer(server.id).isSuccess
-                reached[server.id] = ok
-                updateWidgetReachability(getApplication(), server.id, ok)
-                if (!ok) failed++
+                val result = repo.refreshServer(server.id)
+                reached[server.id] = result.isSuccess
+                updateWidgetReachability(getApplication(), server.id, result.isSuccess)
+                if (result.isFailure) {
+                    failed++
+                    if (firstFailure == null) firstFailure = result.exceptionOrNull()
+                }
             }
             _serverReachableById.value = reached
             _isRefreshing.value = false
             notifyWidgetChanged()
-            if (failed > 0) _toast.emit(ToastMsg(R.string.error_refresh))
+            // v1.0.17 (item 5): the first failure's exact reason.
+            if (failed > 0) _toast.emit(ToastMsg(refreshErrorRes(firstFailure)))
             checkUsageAlerts()
         }
     }
@@ -806,6 +864,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ApiError.Unreachable -> R.string.error_unreachable
         ApiError.ParseError -> R.string.error_parse
         ApiError.Storage -> R.string.error_storage
+        ApiError.NoInternet -> R.string.error_no_internet
         ApiError.Generic -> R.string.error_generic
     }
 
@@ -1419,10 +1478,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // a failed send (0 servers) never does.
                 val now = System.currentTimeMillis()
                 _lastBackupSentAt.value = now
+                _lastAutoBackupFailedAt.value = null
                 app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
-                    .edit().putLong(PREFS_LAST_BACKUP_SENT_AT_MS, now).apply()
+                    .edit()
+                    .putLong(PREFS_LAST_BACKUP_SENT_AT_MS, now)
+                    .remove(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS)
+                    .apply()
                 _toast.emit(ToastMsg(R.string.auto_backup_sent, listOf(sentServers)))
             } else {
+                // v1.0.17 (item 4): a failed manual send counts as a
+                // failed send for the Settings health warning too.
+                val now = System.currentTimeMillis()
+                _lastAutoBackupFailedAt.value = now
+                app.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+                    .edit().putLong(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS, now).apply()
                 _toast.emit(ToastMsg(R.string.auto_backup_failed))
             }
         }

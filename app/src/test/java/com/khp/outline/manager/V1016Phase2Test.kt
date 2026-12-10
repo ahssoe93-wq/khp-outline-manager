@@ -309,7 +309,9 @@ class V1016Phase2Test {
         val source = sourceFile("MainActivity.kt")
         assertTrue(source.contains("BackupHourPickerDialog"))
         assertTrue(source.contains("rescheduleAutoBackup(context, hour)"))
-        assertTrue(source.contains("scheduleAutoBackup(context, settings.backupHour)"))
+        // v1.0.17: enabling schedules BOTH backup times (Time 2 only
+        // when set), so the toggle calls the plural scheduler.
+        assertTrue(source.contains("scheduleAutoBackups(context, settings)"))
         assertTrue(source.contains("rememberTimePickerState"))
     }
 

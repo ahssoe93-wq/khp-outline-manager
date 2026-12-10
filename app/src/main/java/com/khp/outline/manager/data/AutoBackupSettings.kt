@@ -55,6 +55,14 @@ data class AutoBackupSettings(
     val entries: List<AutoBackupEntry> = DEFAULT_ENTRIES,
     /** v1.0.16 (Phase 2, item 2): daily backup hour, local time, 0-23, minutes fixed at :00. */
     val backupHour: Int = DEFAULT_BACKUP_HOUR,
+    /**
+     * v1.0.17 (item 2): the SECOND daily backup hour, local time,
+     * 0-23, minutes fixed at :00. NULL = unset — the user explicitly
+     * rejected a fixed second default (no 21:00), so a fresh install
+     * sends once a day (Time 1 only) until he picks Time 2 himself
+     * in Settings. Stored as -1 when unset (see [KEY_BACKUP_HOUR_2]).
+     */
+    val backupHour2: Int? = null,
 ) {
     companion object {
         /** Encrypted prefs file name. */
@@ -65,6 +73,9 @@ data class AutoBackupSettings(
 
         /** v1.0.16: daily backup hour (0-23). Absent in older saves = default. */
         const val KEY_BACKUP_HOUR = "auto_backup_hour"
+
+        /** v1.0.17: second daily backup hour (0-23); -1 / absent = unset. */
+        const val KEY_BACKUP_HOUR_2 = "auto_backup_hour_2"
 
         /** v1.0.16: the default backup hour — 09:00 local time. */
         const val DEFAULT_BACKUP_HOUR = 9
@@ -252,6 +263,11 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         AutoBackupSettings.KEY_BACKUP_HOUR,
         AutoBackupSettings.DEFAULT_BACKUP_HOUR,
     ).coerceIn(0, 23)
+    // v1.0.17: the second backup hour — -1 / absent = unset (never a
+    // fixed default); out-of-range values are treated as unset, never
+    // trusted.
+    val backupHour2 = prefs.getInt(AutoBackupSettings.KEY_BACKUP_HOUR_2, -1)
+        .takeIf { it in 0..23 }
     // v1.0.11 entries key wins when present.
     val entriesJson = prefs.getString(AutoBackupSettings.KEY_ENTRIES, null)
     if (entriesJson != null) {
@@ -260,6 +276,7 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
             enabled = enabled,
             entries = entries.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
             backupHour = backupHour,
+            backupHour2 = backupHour2,
         )
     }
     // No entries yet: migrate the old single-token keys if they exist.
@@ -272,6 +289,7 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
             enabled = enabled,
             entries = AutoBackupSettings.DEFAULT_ENTRIES,
             backupHour = backupHour,
+            backupHour2 = backupHour2,
         )
     }
     val migrated = migrateLegacyToEntries(
@@ -283,6 +301,7 @@ fun loadAutoBackupSettings(context: Context): AutoBackupSettings {
         enabled = enabled,
         entries = migrated.ifEmpty { AutoBackupSettings.DEFAULT_ENTRIES },
         backupHour = backupHour,
+        backupHour2 = backupHour2,
     )
 }
 
@@ -291,6 +310,7 @@ fun saveAutoBackupSettings(context: Context, settings: AutoBackupSettings) {
     autoBackupPrefs(context).edit()
         .putBoolean(AutoBackupSettings.KEY_ENABLED, settings.enabled)
         .putInt(AutoBackupSettings.KEY_BACKUP_HOUR, settings.backupHour.coerceIn(0, 23))
+        .putInt(AutoBackupSettings.KEY_BACKUP_HOUR_2, settings.backupHour2 ?: -1)
         .putString(
             AutoBackupSettings.KEY_ENTRIES,
             encodeBackupEntries(settings.entries.map { it.trimmed() }),

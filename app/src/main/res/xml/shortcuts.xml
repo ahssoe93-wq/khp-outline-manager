@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.0.17 (item 7): app shortcuts — long-press the launcher icon.
+     Each shortcut fires an explicit intent at MainActivity with a
+     khp:// deep link; MainActivity routes it (Add key opens the Add
+     Key dialog on the last-selected server, Backup now sends the
+     backup immediately, Daily sales opens the Daily Sales screen).
+     Labels reuse the existing strings (add_key / auto_backup_now /
+     daily_sales) so no new locale strings are needed. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="add_key"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/add_key"
+        android:shortcutLongLabel="@string/add_key">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.khp.outline.manager"
+            android:targetClass="com.khp.outline.manager.MainActivity"
+            android:data="khp://add_key" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="backup_now"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/auto_backup_now"
+        android:shortcutLongLabel="@string/auto_backup_now">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.khp.outline.manager"
+            android:targetClass="com.khp.outline.manager.MainActivity"
+            android:data="khp://backup_now" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="daily_sales"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/daily_sales"
+        android:shortcutLongLabel="@string/daily_sales">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.khp.outline.manager"
+            android:targetClass="com.khp.outline.manager.MainActivity"
+            android:data="khp://daily_sales" />
+    </shortcut>
+</shortcuts>

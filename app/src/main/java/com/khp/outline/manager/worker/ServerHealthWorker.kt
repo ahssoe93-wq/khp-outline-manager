@@ -11,10 +11,16 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.khp.outline.manager.App
+import com.khp.outline.manager.data.SharedPrefsAlertLastSentStore
 import com.khp.outline.manager.data.canPostNotifications
+import com.khp.outline.manager.data.postKeyAlertNotification
 import com.khp.outline.manager.data.postServerHealthNotification
+import com.khp.outline.manager.domain.ExpiringKey
 import com.khp.outline.manager.domain.ServerHealthDecision
 import com.khp.outline.manager.domain.ServerHealthState
+import com.khp.outline.manager.domain.dayStartMs
+import com.khp.outline.manager.domain.expiringAlerts
+import com.khp.outline.manager.domain.filterAlertsDue
 import com.khp.outline.manager.domain.nextServerHealth
 import com.khp.outline.manager.widget.PREFS_WIDGET_REACHABILITY
 import com.khp.outline.manager.widget.decodeReachability
@@ -50,9 +56,34 @@ class ServerHealthWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? App ?: return Result.success()
+        val repo = app.repository
+        // v1.0.17 (item 3): expiring-soon alerts — the refresh path
+        // only fires while the app is open, so the 30-minute watch
+        // carries them too. Cached keys only (expiry is app-side), no
+        // network, and NOT gated on the server-down toggle: the
+        // notification permission is the only gate. The shared
+        // last-sent store dedups against the refresh path, so a key
+        // never notifies twice for the same event in one day.
+        if (canPostNotifications(applicationContext)) {
+            try {
+                val now = System.currentTimeMillis()
+                val keys = repo.getAllKeys().map {
+                    ExpiringKey(it.serverId, it.keyId, it.name, it.expiresAtEpochMs)
+                }
+                val alerts = expiringAlerts(keys, now)
+                if (alerts.isNotEmpty()) {
+                    val store = SharedPrefsAlertLastSentStore(applicationContext)
+                    val todayStart = dayStartMs(now)
+                    val due = filterAlertsDue(alerts, store.getAll(), todayStart)
+                    for (alert in due) postKeyAlertNotification(applicationContext, alert)
+                    if (due.isNotEmpty()) store.recordAlerted(due, todayStart)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "server-health: expiring check failed", e)
+            }
+        }
         if (!App.isServerDownAlertsEnabled(app)) return Result.success()
         if (!canPostNotifications(applicationContext)) return Result.success()
-        val repo = app.repository
         val store = ServerHealthStore(applicationContext)
         val servers = try {
             repo.getAllServers()

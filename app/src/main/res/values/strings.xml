@@ -352,4 +352,16 @@
     <string name="widget_today_sales">Today\'s sales</string>
     <string name="widget_no_sales">No sales today</string>
     <string name="widget_sales_summary">%1$d keys • %2$s ks</string>
+    <!-- v1.0.17 -->
+    <string name="backup_time_1">Backup time 1</string>
+    <string name="backup_time_2">Backup time 2</string>
+    <string name="backup_time_2_hint">Second daily backup — optional. Leave unset for one backup a day.</string>
+    <string name="backup_time_not_set">Not set</string>
+    <string name="backup_warning_no_bot">Daily auto backup is ON but no backup bot is set — backups are not being sent.</string>
+    <string name="backup_warning_last_failed">The last daily auto backup failed — check the bot token and chat IDs.</string>
+    <string name="error_no_internet">No internet — check the connection and try again.</string>
+    <string name="notif_expiring_3days_title">Key expires in 3 days</string>
+    <string name="notif_expiring_3days_body">%1$s expires in 3 days</string>
+    <string name="notif_expiring_today_title">Key expires today</string>
+    <string name="notif_expiring_today_body">%1$s expires today</string>
 </resources>

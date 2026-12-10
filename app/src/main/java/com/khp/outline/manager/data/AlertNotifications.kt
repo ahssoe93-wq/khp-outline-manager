@@ -92,6 +92,10 @@ fun postKeyAlertNotification(context: Context, alert: PendingAlert) {
             context.getString(R.string.notif_leak_body, alert.keyName, alert.arg1 ?: "", alert.arg2 ?: "")
         AlertKind.GbOut -> context.getString(R.string.notif_gb_out_title) to
             context.getString(R.string.notif_gb_out_body, alert.keyName, alert.arg1 ?: "")
+        AlertKind.Expiring3Days -> context.getString(R.string.notif_expiring_3days_title) to
+            context.getString(R.string.notif_expiring_3days_body, alert.keyName)
+        AlertKind.ExpiringToday -> context.getString(R.string.notif_expiring_today_title) to
+            context.getString(R.string.notif_expiring_today_body, alert.keyName)
     }
     postNotification(context, alertNotificationId(alert), title, body)
 }

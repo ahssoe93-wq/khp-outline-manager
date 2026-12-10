@@ -24,7 +24,13 @@ const val LEAK_JUMP_BYTES = USAGE_ALERT_FAST_JUMP_BYTES
 const val LEAK_JUMP_WINDOW_MS = 30L * 60 * 1000
 
 /** The alert conditions that can raise a system notification. */
-enum class AlertKind { NearLimit, FastUse, Leak, GbOut }
+enum class AlertKind {
+    NearLimit, FastUse, Leak, GbOut,
+    /** v1.0.17 (item 3): a key expires in 3 days. */
+    Expiring3Days,
+    /** v1.0.17 (item 3): a key expires today (its last valid day). */
+    ExpiringToday,
+}
 
 /** One alert that wants a system notification. */
 data class PendingAlert(

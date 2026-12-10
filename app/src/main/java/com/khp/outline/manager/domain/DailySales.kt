@@ -166,6 +166,12 @@ data class SaleRow(
     val keyId: String = "",
     /** v1.0.9: second-line note, e.g. "Dec 9 --> Dec 11 ( Paid )" — null = none. */
     val paidNote: String? = null,
+    /**
+     * v1.0.17: how long this credit key has been unpaid, e.g.
+     * "unpaid 5 days" — null for non-credit rows (sales rows never
+     * carry it).
+     */
+    val creditAgeText: String? = null,
 )
 
 /**
@@ -426,11 +432,32 @@ private fun creditTermText(key: UnpaidCreditKey, presets: List<KeyPreset>): Stri
 }
 
 /**
+ * v1.0.17: how long a credit key has been unpaid — whole days since
+ * the key was created ([createdAtEpochMs]). Null when the creation
+ * time is unknown (the row simply shows no age). "unpaid today" for
+ * a key issued today, "unpaid 1 day", else "unpaid N days".
+ */
+fun creditAgeText(createdAtEpochMs: Long?, nowMs: Long = System.currentTimeMillis()): String? {
+    val created = createdAtEpochMs ?: return null
+    val days = daysBetween(created, nowMs)
+    return when {
+        days <= 0 -> "unpaid today"
+        days == 1 -> "unpaid 1 day"
+        else -> "unpaid $days days"
+    }
+}
+
+/**
  * v1.0.9: Credit dialog rows — EXACTLY like Sales rows (name, created
  * time, term, price), numbered from 1 in issue order. Names are plain
  * (no `_Exp_` suffix); the term has NO parentheses.
+ * v1.0.17: each row also carries its unpaid age ([creditAgeText]).
  */
-fun creditSaleRows(keys: List<UnpaidCreditKey>, presets: List<KeyPreset>): List<SaleRow> =
+fun creditSaleRows(
+    keys: List<UnpaidCreditKey>,
+    presets: List<KeyPreset>,
+    nowMs: Long = System.currentTimeMillis(),
+): List<SaleRow> =
     keys.sortedWith(
         compareBy<UnpaidCreditKey> { it.createdAtEpochMs ?: Long.MAX_VALUE }.thenBy { it.keyId },
     ).mapIndexed { index, key ->
@@ -442,6 +469,7 @@ fun creditSaleRows(keys: List<UnpaidCreditKey>, presets: List<KeyPreset>): List<
             priceKs = key.priceKs,
             serverId = key.serverId,
             keyId = key.keyId,
+            creditAgeText = creditAgeText(key.createdAtEpochMs, nowMs),
         )
     }
 

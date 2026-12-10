@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -115,6 +116,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -181,6 +184,7 @@ import com.khp.outline.manager.domain.closedDays
 import com.khp.outline.manager.domain.dayStartMs
 import com.khp.outline.manager.domain.daysBetween
 import com.khp.outline.manager.domain.formatDayLabel
+import com.khp.outline.manager.domain.formatShortDay
 import com.khp.outline.manager.domain.formatMonthLabel
 import com.khp.outline.manager.domain.lastValidDayMs
 import com.khp.outline.manager.domain.saleRows
@@ -191,9 +195,12 @@ import com.khp.outline.manager.repository.KeyRow
 import com.khp.outline.manager.ui.KhpColors
 import com.khp.outline.manager.ui.KhpTheme
 import com.khp.outline.manager.ui.QrCode
+import com.khp.outline.manager.worker.AUTO_BACKUP_UNIQUE_WORK_NAME_2
 import com.khp.outline.manager.worker.cancelAutoBackup
+import com.khp.outline.manager.worker.cancelAutoBackupSecond
 import com.khp.outline.manager.worker.rescheduleAutoBackup
 import com.khp.outline.manager.worker.scheduleAutoBackup
+import com.khp.outline.manager.worker.scheduleAutoBackups
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -208,8 +215,19 @@ class MainActivity : ComponentActivity() {
 
     private val vm: MainViewModel by viewModels()
 
+    /**
+     * v1.0.17 (item 7): the pending app-shortcut action ("add_key" /
+     * "backup_now" / "daily_sales", the host of the khp:// deep link
+     * the shortcut fires). Set from the launch intent in [onCreate]
+     * and from [onNewIntent] when the app is already running (see
+     * singleTop in the manifest); AppNav consumes it once by calling
+     * [consumeShortcutAction].
+     */
+    private var shortcutAction by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        shortcutAction = intent?.data?.host
         setContent {
             // v1.0.3: dark / light mode, persisted in khp_prefs (default dark).
             var dark by remember { mutableStateOf(App.isDarkMode(application)) }
@@ -224,12 +242,25 @@ class MainActivity : ComponentActivity() {
                             dark = it
                             App.setDarkMode(application, it)
                         },
+                        shortcutAction = shortcutAction,
+                        onShortcutConsumed = { shortcutAction = null },
                     )
                 } else {
                     LockScreen(onUnlock = { unlocked = true })
                 }
             }
         }
+    }
+
+    /**
+     * v1.0.17 (item 7): a shortcut tap while the app is already
+     * running (singleTop) — replace the intent and re-route it, so
+     * the shortcut works from anywhere, not just a cold launch.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        shortcutAction = intent.data?.host
     }
 }
 
@@ -426,7 +457,15 @@ private sealed interface Dialog {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Boolean) -> Unit) {
+private fun AppNav(
+    vm: MainViewModel,
+    darkMode: Boolean,
+    onToggleDarkMode: (Boolean) -> Unit,
+    /** v1.0.17 (item 7): the pending app-shortcut action, if any. */
+    shortcutAction: String? = null,
+    /** v1.0.17 (item 7): called once the shortcut has been routed. */
+    onShortcutConsumed: () -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -480,6 +519,34 @@ private fun AppNav(vm: MainViewModel, darkMode: Boolean, onToggleDarkMode: (Bool
             showDailySales -> showDailySales = false
             showSettings -> showSettings = false
             selectedServerId != null -> vm.selectServer(null)
+        }
+    }
+
+    // v1.0.17 (item 7): app shortcuts — route once, then consume:
+    // Daily sales opens its screen; Backup now sends immediately;
+    // Add key opens the Add Key dialog once a server is selected
+    // (the last-selected server is restored by the ViewModel; with
+    // none selected yet, the first server is picked). With no server
+    // at all the action stays pending until one exists.
+    LaunchedEffect(shortcutAction, selectedServerId, servers) {
+        when (shortcutAction) {
+            "daily_sales" -> {
+                showDailySales = true
+                onShortcutConsumed()
+            }
+            "backup_now" -> {
+                vm.backupNow()
+                onShortcutConsumed()
+            }
+            "add_key" -> {
+                if (selectedServerId != null) {
+                    dialog = Dialog.AddKey
+                    onShortcutConsumed()
+                } else if (servers.isNotEmpty()) {
+                    vm.selectServer(servers.first().id)
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -1278,6 +1345,29 @@ private fun ServersScreen(
     }
 }
 
+/**
+ * v1.0.17 (item 8): the lime bar-chart icon in the All-servers stats
+ * line — three ascending bars, like the approved sample
+ * (v1017-server-stats-sample.png). Drawn, not an asset: no new
+ * resource, no extra APK weight.
+ */
+@Composable
+private fun BarChartIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(14.dp)) {
+        val barWidth = size.width / 5f
+        val gap = size.width / 10f
+        val heights = listOf(0.45f, 0.7f, 1f)
+        for ((i, h) in heights.withIndex()) {
+            val barHeight = size.height * h
+            drawRect(
+                color = KhpColors.Lime,
+                topLeft = Offset(i * (barWidth + gap), size.height - barHeight),
+                size = Size(barWidth, barHeight),
+            )
+        }
+    }
+}
+
 @Composable
 private fun ServerCard(server: ServerEntity, stats: ServerStats, reachable: Boolean?, onClick: () -> Unit) {
     Card(
@@ -1304,32 +1394,50 @@ private fun ServerCard(server: ServerEntity, stats: ServerStats, reachable: Bool
                 )
             }
             Spacer(Modifier.height(4.dp))
-            // v1.0.15: live stats on the second line — Active /
-            // Expired / Usage (sample v1015-server-stats-sample.png).
-            // Expired means the date ended OR the GB is used up
-            // ([computeServerStats]). Labels grey, values white bold.
-            // The old "N keys • total" line is gone — the stats line
-            // carries the same facts (total = active + expired). The
-            // words and gaps mirror R.string.server_stats exactly.
-            Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Active: ") }
-                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
-                        append("${stats.active} keys")
-                    }
-                    append("   ")
-                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Expired: ") }
-                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
-                        append("${stats.expired} keys")
-                    }
-                    append("   ")
-                    withStyle(SpanStyle(color = KhpColors.OnSurfaceMuted)) { append("Usage: ") }
-                    withStyle(SpanStyle(color = KhpColors.OnBackground, fontWeight = FontWeight.Bold)) {
-                        append(UsageFormat.formatBytes(stats.totalTrafficBytes))
-                    }
-                },
-                fontSize = 14.sp,
-            )
+            // v1.0.17 (item 8): all-servers stats on ONE line
+            // (approved sample v1017-server-stats-sample.png) — a
+            // small BLUE ball #3B82F6 + active keys, a RED ball
+            // #F44336 + expired keys, then a lime bar-chart icon
+            // (three ascending bars) + the usage value. No labels,
+            // no wrapping: the old "Active: … Expired: … Usage: …"
+            // text wrapped the usage onto a second line. The old
+            // R.string.server_stats wording is retired with it.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    modifier = Modifier.size(8.dp).background(
+                        Color(0xFF3B82F6), CircleShape,
+                    ),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "${stats.active} keys",
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, softWrap = false,
+                )
+                Spacer(Modifier.width(16.dp))
+                Box(
+                    modifier = Modifier.size(8.dp).background(
+                        Color(0xFFF44336), CircleShape,
+                    ),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "${stats.expired} keys",
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, softWrap = false,
+                )
+                Spacer(Modifier.width(16.dp))
+                BarChartIcon()
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = UsageFormat.formatBytes(stats.totalTrafficBytes),
+                    fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, softWrap = false,
+                )
+            }
             if (!server.shareDomain.isNullOrBlank()) {
                 Text(text = server.shareDomain!!, color = KhpColors.Lime, fontSize = 13.sp)
             }
@@ -1475,33 +1583,40 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                             fontSize = 17.sp, fontWeight = FontWeight.Bold,
                         )
                         Spacer(Modifier.height(10.dp))
-                        // The monthly totals row — same columns as the
-                        // day rows below, values neon green. The
-                        // 20dp spacer lines up with the day chevron.
+                        // v1.0.17 (item 1): the TOTAL row is SPREAD WIDE
+                        // (approved sample v1017-dailysales-wide-sample.png):
+                        // "8 keys" at the FAR LEFT, directly under the
+                        // word TOTAL (the date column), "20 M" in the
+                        // middle, "68,000 ks" right-aligned to the full
+                        // width — it does NOT line up with the day-row
+                        // columns any more. Column weights (of 100):
+                        // date 33 / keys 25 / term 18 / amount 24, so
+                        // the day keys land at ~x320/921 and the term
+                        // at ~x500/921 on a 390px screen, with the
+                        // amount right-aligned before the chevron.
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Spacer(Modifier.weight(140f))
                             Text(
                                 text = monthTotals.keysText(),
                                 fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 color = KhpColors.Lime,
                                 maxLines = 1, softWrap = false,
-                                modifier = Modifier.weight(68f),
+                                modifier = Modifier.weight(33f),
                             )
+                            Spacer(Modifier.weight(12f))
                             Text(
                                 text = monthTotals.termText(),
                                 fontSize = 14.sp, fontWeight = FontWeight.Bold,
                                 color = KhpColors.Lime,
                                 maxLines = 1, softWrap = false,
-                                modifier = Modifier.weight(60f),
+                                modifier = Modifier.weight(18f),
                             )
                             // v1.0.16 (item 1): the amount never wraps —
                             // "73,000 ks" stays on ONE line (auto-shrink).
                             DailyAmountText(
                                 text = monthTotals.amountText(),
                                 color = KhpColors.Lime,
-                                modifier = Modifier.weight(76f),
+                                modifier = Modifier.weight(37f),
                             )
-                            Spacer(Modifier.width(20.dp))
                         }
                         HorizontalDivider(
                             color = KhpColors.SurfaceHigh,
@@ -1526,29 +1641,32 @@ private fun DailySalesScreen(vm: MainViewModel, onBack: () -> Unit) {
                                     .clickable { detailDay = day },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                // v1.0.17 (item 1): no year — "Dec 10",
+                                // not "Dec 10, 2026" (approved sample
+                                // v1017-dailysales-wide-sample.png).
                                 Text(
-                                    text = formatDayLabel(day),
+                                    text = formatShortDay(day),
                                     fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.weight(140f),
+                                    modifier = Modifier.weight(33f),
                                 )
                                 Text(
                                     text = totals.keysText(),
                                     fontSize = 14.sp,
                                     maxLines = 1, softWrap = false,
-                                    modifier = Modifier.weight(68f),
+                                    modifier = Modifier.weight(25f),
                                 )
                                 Text(
                                     text = totals.termText(),
                                     fontSize = 14.sp,
                                     maxLines = 1, softWrap = false,
-                                    modifier = Modifier.weight(60f),
+                                    modifier = Modifier.weight(18f),
                                 )
                                 // v1.0.16 (item 1): the amount never wraps —
                                 // "73,000 ks" stays on ONE line (auto-shrink).
                                 DailyAmountText(
                                     text = totals.amountText(),
                                     color = KhpColors.OnBackground,
-                                    modifier = Modifier.weight(76f),
+                                    modifier = Modifier.weight(24f),
                                 )
                                 Text(
                                     text = ">",
@@ -2464,6 +2582,14 @@ private fun SaleRowAligned(row: SaleRow, trailing: @Composable (() -> Unit)? = n
                 modifier = Modifier.padding(start = 2.dp, top = 2.dp),
             )
         }
+        // v1.0.17 (item 6): a credit row's unpaid age — "unpaid 5
+        // days" — as a second line, like the Paid marker note.
+        row.creditAgeText?.let { age ->
+            Text(
+                text = age, fontSize = 11.sp, color = KhpColors.Amber,
+                modifier = Modifier.padding(start = 2.dp, top = 2.dp),
+            )
+        }
     }
 }
 
@@ -2525,6 +2651,16 @@ private fun CreditRowAligned(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).offset { IntOffset(-1, 0) },
             )
+            // v1.0.17 (item 6): how long this credit has been unpaid
+            // ("unpaid 5 days") — on the server line, before Paid.
+            row.creditAgeText?.let { age ->
+                Text(
+                    text = age, fontSize = 12.sp, color = KhpColors.Amber,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1, softWrap = false,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+            }
             Button(
                 onClick = onMarkPaid,
                 colors = ButtonDefaults.buttonColors(
@@ -4852,6 +4988,11 @@ private fun SettingsScreen(
     // v1.0.15: when the last backup was actually sent (for the
     // "Last sent: ..." line under "Backup now").
     val lastBackupSentAt by vm.lastBackupSentAt.collectAsState()
+    // v1.0.17 (item 4): when the last auto-backup run FAILED (for
+    // the red health warning). The worker writes both stamps while
+    // the app is open, so Settings re-reads them on entry.
+    val lastAutoBackupFailedAt by vm.lastAutoBackupFailedAt.collectAsState()
+    LaunchedEffect(Unit) { vm.refreshBackupStatus() }
             // v1.0.4: App Lock (PIN) state.
     var lockEnabled by remember { mutableStateOf(App.isAppLockEnabled(app)) }
     var showSetPin by remember { mutableStateOf(false) }
@@ -5028,7 +5169,10 @@ private fun SettingsScreen(
                         checked = settings.enabled,
                         onCheckedChange = { want ->
                             save(settings.copy(enabled = want))
-                            if (want) scheduleAutoBackup(context, settings.backupHour) else cancelAutoBackup(context)
+                            // v1.0.17 (item 2): enabling schedules BOTH
+                            // times (Time 2 only when set); disabling
+                            // cancels both.
+                            if (want) scheduleAutoBackups(context, settings) else cancelAutoBackup(context)
                         },
                     )
                 }
@@ -5056,6 +5200,27 @@ private fun SettingsScreen(
                     fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                // v1.0.17 (item 4): backup HEALTH warning — a clear RED
+                // line while Daily auto backup is ON but the backup is
+                // not working: no bot configured at all, or the last
+                // send failed (and no successful send since). "Never
+                // sent yet" alone is NOT the warning — this line is.
+                if (settings.enabled) {
+                    val noBot = settings.sendTargets().isEmpty()
+                    val lastFailed = lastAutoBackupFailedAt != null &&
+                        (lastBackupSentAt == null || lastAutoBackupFailedAt!! > lastBackupSentAt!!)
+                    if (noBot || lastFailed) {
+                        Text(
+                            text = stringResource(
+                                if (noBot) R.string.backup_warning_no_bot
+                                else R.string.backup_warning_last_failed,
+                            ),
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = KhpColors.Red,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
                 // v1.0.16 (Phase 2, item 2): backup hour — tap to pick
                 // the hour the daily backup is sent (minutes fixed at
                 // :00). A change saves the hour and, while the backup
@@ -5069,7 +5234,9 @@ private fun SettingsScreen(
                         .padding(vertical = 8.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(stringResource(R.string.backup_time), fontSize = 16.sp)
+                        // v1.0.17 (item 2): this is Time 1 (09:00
+                        // default, unchanged); Time 2 follows below.
+                        Text(stringResource(R.string.backup_time_1), fontSize = 16.sp)
                         Text(
                             stringResource(R.string.backup_time_hint),
                             fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
@@ -5090,6 +5257,56 @@ private fun SettingsScreen(
                                 val next = settings.copy(backupHour = hour)
                                 save(next)
                                 if (next.enabled) rescheduleAutoBackup(context, hour)
+                            }
+                        },
+                    )
+                }
+                // v1.0.17 (item 2): Backup Time 2 — a SECOND daily
+                // send at a second hour the user picks himself. LEFT
+                // UNSET by default (no fixed 21:00 — he rejected it):
+                // unset = one send a day, set = two sends a day. The
+                // picker's "Not set" clears it again.
+                var showBackupHour2Picker by remember { mutableStateOf(false) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { showBackupHour2Picker = true }
+                        .padding(vertical = 8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.backup_time_2), fontSize = 16.sp)
+                        Text(
+                            stringResource(R.string.backup_time_2_hint),
+                            fontSize = 13.sp, color = KhpColors.OnSurfaceMuted,
+                        )
+                    }
+                    Text(
+                        text = settings.backupHour2?.let { String.format(Locale.US, "%02d:00", it) }
+                            ?: stringResource(R.string.backup_time_not_set),
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = KhpColors.Lime,
+                    )
+                }
+                if (showBackupHour2Picker) {
+                    BackupHourPickerDialog(
+                        currentHour = settings.backupHour2 ?: settings.backupHour,
+                        onDismiss = { showBackupHour2Picker = false },
+                        onConfirm = { hour ->
+                            showBackupHour2Picker = false
+                            if (hour != settings.backupHour2) {
+                                val next = settings.copy(backupHour2 = hour)
+                                save(next)
+                                if (next.enabled) {
+                                    rescheduleAutoBackup(
+                                        context, hour, AUTO_BACKUP_UNIQUE_WORK_NAME_2,
+                                    )
+                                }
+                            }
+                        },
+                        onClear = {
+                            showBackupHour2Picker = false
+                            if (settings.backupHour2 != null) {
+                                save(settings.copy(backupHour2 = null))
+                                if (settings.enabled) cancelAutoBackupSecond(context)
                             }
                         },
                     )
@@ -5241,11 +5458,17 @@ private fun SettingsScreen(
  * :00 (said in the dialog text) and ignored on confirm.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+/**
+ * v1.0.16: hour picker for the daily backup time (minutes fixed at
+ * :00). v1.0.17 (item 2): [onClear] adds a "Not set" button (Time 2
+ * only) that clears the second time instead of picking an hour.
+ */
 @Composable
 private fun BackupHourPickerDialog(
     currentHour: Int,
     onDismiss: () -> Unit,
     onConfirm: (Int) -> Unit,
+    onClear: (() -> Unit)? = null,
 ) {
     val state = rememberTimePickerState(
         initialHour = currentHour.coerceIn(0, 23),
@@ -5270,7 +5493,14 @@ private fun BackupHourPickerDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = KhpColors.Lime, contentColor = Color.Black),
             ) { Text(stringResource(R.string.save), fontWeight = FontWeight.Bold) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+        dismissButton = {
+            Row {
+                if (onClear != null) {
+                    TextButton(onClick = onClear) { Text(stringResource(R.string.backup_time_not_set)) }
+                }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            }
+        },
     )
 }
 

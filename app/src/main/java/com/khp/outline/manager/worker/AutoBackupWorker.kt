@@ -10,6 +10,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.khp.outline.manager.App
+import com.khp.outline.manager.PREFS_LAST_BACKUP_SENT_AT_MS
 import com.khp.outline.manager.data.AutoBackupSettings
 import com.khp.outline.manager.data.BackupCodec
 import com.khp.outline.manager.data.TelegramSender
@@ -75,6 +76,12 @@ class AutoBackupWorker(
         }
         val runTimestamp = System.currentTimeMillis()
         val outcomes = sendAllServerBackups(fullServers, settings, runTimestamp)
+        // v1.0.17 (item 4): the Settings health warning reads these —
+        // a run that sent anything stamps "last sent" (and clears a
+        // previous failure); a run that sent nothing at all stamps
+        // "last failed". Both live in "khp_prefs", next to the manual
+        // Backup-now stamp the ViewModel writes.
+        recordAutoBackupOutcome(applicationContext, outcomes, runTimestamp)
         return decideWorkResult(outcomes)
     }
 
@@ -83,8 +90,56 @@ class AutoBackupWorker(
     }
 }
 
-/** Unique periodic-work name (stable — the UI wave uses it to cancel). */
+/** Unique periodic-work name for the FIRST daily backup (stable — the UI wave uses it to cancel). */
 const val AUTO_BACKUP_UNIQUE_WORK_NAME = "khp-auto-backup"
+
+/**
+ * v1.0.17 (item 2): unique periodic-work name for the SECOND daily
+ * backup (Time 2). A separate unique work per time — WorkManager has
+ * one schedule per unique name, so two times need two works.
+ */
+const val AUTO_BACKUP_UNIQUE_WORK_NAME_2 = "khp-auto-backup-2"
+
+/**
+ * v1.0.17 (item 4): last FAILED daily auto-backup run, in
+ * SharedPreferences "khp_prefs" (ms epoch; 0 / absent = never
+ * failed). The Settings warning shows when this is newer than the
+ * last successful send. Written by the worker ([recordAutoBackupOutcome])
+ * and by the manual Backup-now path on failure.
+ */
+const val PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS = "last_auto_backup_failed_at_ms"
+
+/**
+ * v1.0.17 (item 4): record one auto-backup run's outcome in
+ * "khp_prefs". Any file sent = success: stamp "last sent" and clear
+ * a previous failure. Nothing sent at all (and at least one file was
+ * attempted) = failure: stamp "last failed". An empty outcome list
+ * (no servers) records nothing.
+ */
+fun recordAutoBackupOutcome(
+    context: Context,
+    outcomes: List<ServerBackupOutcome>,
+    nowMs: Long = System.currentTimeMillis(),
+) {
+    if (outcomes.isEmpty()) return
+    val prefs = context.getSharedPreferences("khp_prefs", Context.MODE_PRIVATE)
+    if (outcomes.any { it.sentToChats > 0 }) {
+        prefs.edit()
+            .putLong(PREFS_LAST_BACKUP_SENT_AT_MS, nowMs)
+            .remove(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS)
+            .apply()
+    } else {
+        prefs.edit().putLong(PREFS_LAST_AUTO_BACKUP_FAILED_AT_MS, nowMs).apply()
+    }
+}
+
+/**
+ * v1.0.17 (item 2): the daily backup hours to schedule, in order —
+ * Time 1 always (default 09:00), Time 2 only when the user has set
+ * it (null = unset = one send a day). Pure / unit-testable.
+ */
+fun backupHours(settings: AutoBackupSettings): List<Int> =
+    listOfNotNull(settings.backupHour, settings.backupHour2)
 
 /**
  * v1.0.16 (Phase 2, item 2): the default daily backup hour, local
@@ -118,10 +173,16 @@ fun millisUntilNextBackupHour(hour: Int, nowMs: Long): Long {
 /**
  * Enqueue the daily auto-backup (KEEP: never duplicates the schedule).
  * The first run lands on the next [hour]:00 local time, then every
- * 24h after that. No-arg callers get the default hour.
+ * 24h after that. No-arg callers get the default hour. [workName]
+ * picks the slot: Time 1 uses [AUTO_BACKUP_UNIQUE_WORK_NAME], Time 2
+ * uses [AUTO_BACKUP_UNIQUE_WORK_NAME_2].
  */
 @Suppress("DEPRECATION") // (long, TimeUnit) ctor avoids java.time on minSdk 24
-fun scheduleAutoBackup(context: Context, hour: Int = DEFAULT_BACKUP_HOUR) {
+fun scheduleAutoBackup(
+    context: Context,
+    hour: Int = DEFAULT_BACKUP_HOUR,
+    workName: String = AUTO_BACKUP_UNIQUE_WORK_NAME,
+) {
     val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(24, TimeUnit.HOURS)
         .setInitialDelay(
             millisUntilNextBackupHour(hour, System.currentTimeMillis()),
@@ -134,10 +195,23 @@ fun scheduleAutoBackup(context: Context, hour: Int = DEFAULT_BACKUP_HOUR) {
         )
         .build()
     WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-        AUTO_BACKUP_UNIQUE_WORK_NAME,
+        workName,
         ExistingPeriodicWorkPolicy.KEEP,
         request,
     )
+}
+
+/**
+ * v1.0.17 (item 2): enqueue BOTH daily backups from [settings] —
+ * Time 1 always, Time 2 only when set (unset = one send a day).
+ * Each slot is its own unique work, so one slot never disturbs the
+ * other.
+ */
+fun scheduleAutoBackups(context: Context, settings: AutoBackupSettings) {
+    scheduleAutoBackup(context, settings.backupHour, AUTO_BACKUP_UNIQUE_WORK_NAME)
+    settings.backupHour2?.let { hour2 ->
+        scheduleAutoBackup(context, hour2, AUTO_BACKUP_UNIQUE_WORK_NAME_2)
+    }
 }
 
 /**
@@ -145,16 +219,38 @@ fun scheduleAutoBackup(context: Context, hour: Int = DEFAULT_BACKUP_HOUR) {
  * KEEP alone would ignore the new request while the old work still
  * exists, so the old work is cancelled first and the new request is
  * then enqueued with KEEP (still a single unique work, never a
- * duplicate). The next run lands on the next [hour]:00.
+ * duplicate). The next run lands on the next [hour]:00. [workName]
+ * picks the slot (default Time 1).
  */
-fun rescheduleAutoBackup(context: Context, hour: Int) {
-    cancelAutoBackup(context)
-    scheduleAutoBackup(context, hour)
+fun rescheduleAutoBackup(context: Context, hour: Int, workName: String = AUTO_BACKUP_UNIQUE_WORK_NAME) {
+    cancelAutoBackupWork(context, workName)
+    scheduleAutoBackup(context, hour, workName)
 }
 
-/** Cancel the daily auto-backup. */
+/**
+ * v1.0.17 (item 2): re-enqueue BOTH daily backups from [settings]
+ * (e.g. after the toggle is flipped back on): cancel every slot,
+ * then schedule Time 1 and Time 2 (when set) fresh.
+ */
+fun rescheduleAutoBackups(context: Context, settings: AutoBackupSettings) {
+    cancelAutoBackup(context)
+    scheduleAutoBackups(context, settings)
+}
+
+/** Cancel one auto-backup slot by its unique work name. */
+fun cancelAutoBackupWork(context: Context, workName: String) {
+    WorkManager.getInstance(context).cancelUniqueWork(workName)
+}
+
+/** v1.0.17 (item 2): cancel the second daily backup (Time 2) only. */
+fun cancelAutoBackupSecond(context: Context) {
+    cancelAutoBackupWork(context, AUTO_BACKUP_UNIQUE_WORK_NAME_2)
+}
+
+/** Cancel the daily auto-backup (BOTH slots). */
 fun cancelAutoBackup(context: Context) {
-    WorkManager.getInstance(context).cancelUniqueWork(AUTO_BACKUP_UNIQUE_WORK_NAME)
+    cancelAutoBackupWork(context, AUTO_BACKUP_UNIQUE_WORK_NAME)
+    cancelAutoBackupWork(context, AUTO_BACKUP_UNIQUE_WORK_NAME_2)
 }
 
 /** Caption for a server's backup file: `🤎<ServerName>_<YYYY-MM-DD_HH-MM>`. */

@@ -352,4 +352,16 @@
     <string name="widget_today_sales">Today\'s sales</string>
     <string name="widget_no_sales">No sales today</string>
     <string name="widget_sales_summary">%1$d keys • %2$s ks</string>
+    <!-- v1.0.17 -->
+    <string name="backup_time_1">အရန်သိမ်းချိန် ၁</string>
+    <string name="backup_time_2">အရန်သိမ်းချိန် ၂</string>
+    <string name="backup_time_2_hint">ဒုတိယ နေ့စဉ် အရန်သိမ်းခြင်း — ရွေးချယ်နိုင်ပါတယ်။ မသတ်မှတ်ရင် တစ်နေ့ တစ်ကြိမ်သာ ပို့ပါတယ်။</string>
+    <string name="backup_time_not_set">မသတ်မှတ်ရသေး</string>
+    <string name="backup_warning_no_bot">နေ့စဉ် အရန်သိမ်းခြင်း ဖွင့်ထားပေမယ့် backup bot မသတ်မှတ်ရသေးပါ — အရန်သိမ်းခြင်း ပို့မနေပါ။</string>
+    <string name="backup_warning_last_failed">နောက်ဆုံး နေ့စဉ် အရန်သိမ်းခြင်း မအောင်ပါ — Bot token နဲ့ Chat ID များကို စစ်ပါ။</string>
+    <string name="error_no_internet">အင်တာနက် မရှိပါ — ဆက်သွယ်မှုကို စစ်ပြီး ပြန်ကြိုးစားပါ။</string>
+    <string name="notif_expiring_3days_title">Key ၃ ရက်အတွင်း သက်တမ်းကုန်မည်</string>
+    <string name="notif_expiring_3days_body">%1$s သည် ၃ ရက်အတွင်း သက်တမ်းကုန်မည်</string>
+    <string name="notif_expiring_today_title">Key ဒီနေ့ သက်တမ်းကုန်မည်</string>
+    <string name="notif_expiring_today_body">%1$s ဒီနေ့ သက်တမ်းကုန်မည်</string>
 </resources>

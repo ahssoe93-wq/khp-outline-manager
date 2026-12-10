@@ -226,4 +226,6 @@ class WrongSecretException : IOException("Server answered 404 (wrong Management 
 
 enum class ApiError {
     WrongSecret, Certificate, Unreachable, Generic, ParseError, Storage,
+    /** v1.0.17 (item 5): the phone itself has no internet — checked before any server error. */
+    NoInternet,
 }
